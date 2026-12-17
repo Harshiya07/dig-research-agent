@@ -17,11 +17,16 @@ export type SubQuestion = { id: string; question: string; angle: string; queries
 
 export type Plan = { title: string; approach: string; subquestions: SubQuestion[] };
 
+/** The text of a page a researcher read (kept so the fact-checker can check claims against it). */
+export type PageText = { title: string; url: string; text: string };
+
 export type ResearchNote = {
   id: string;
   question: string;
   notes: string;
   sources: Source[];
+  /** Original page text. Sent only to the fact-checker, never stored. */
+  pages?: PageText[];
 };
 
 export type Verdict = "verified" | "weak" | "unsupported";
@@ -33,6 +38,10 @@ export type ClaimCheck = {
   confidence: number;
   reason: string;
   source_url: string | null;
+  /** The sentence from the source page that supports the claim, checked in code. */
+  quote?: string;
+  /** Set when the code check overruled the model's verdict. */
+  overruled?: string;
 };
 
 export type FactCheck = {

@@ -1,4 +1,4 @@
-import { DEPTH_SETTINGS, type BlockRef, type Depth, type Plan, type ResearchNote } from "@/lib/types";
+import { DEPTH_SETTINGS, type BlockRef, type PageText, type Depth, type Plan, type ResearchNote } from "@/lib/types";
 
 export function str(v: unknown, max: number): string | null {
   return typeof v === "string" && v.trim().length > 0 && v.length <= max ? v.trim() : null;
@@ -59,6 +59,14 @@ export function blocksOf(v: unknown): BlockRef[] | null {
     if (text.trim()) out.push({ id, text });
   }
   return out.length ? out : null;
+}
+
+export function pagesOf(v: unknown): PageText[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .slice(0, 80)
+    .filter((p) => typeof p?.url === "string" && typeof p?.text === "string")
+    .map((p) => ({ title: String(p.title ?? p.url).slice(0, 300), url: p.url.slice(0, 2000), text: p.text.slice(0, 8000) }));
 }
 
 export function bad(message: string): Response {

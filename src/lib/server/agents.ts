@@ -6,6 +6,7 @@ import {
   type ClaimCheck,
   type Depth,
   type FactCheck,
+  type PageText,
   type Plan,
   type ResearchNote,
   type Source,
@@ -165,7 +166,8 @@ Only state facts that appear in the pages. Use only URLs from the pages. If the 
 
   if (!text) throw new UserFacingError("Researcher returned no notes.");
   const sources: Source[] = hits.map((h) => ({ title: h.title, url: h.url }));
-  return { note: { id: sub.id, question: sub.question, notes: text, sources }, usage };
+  const pages = hits.map((h) => ({ title: h.title, url: h.url, text: h.content }));
+  return { note: { id: sub.id, question: sub.question, notes: text, sources, pages }, usage };
 }
 
 /* ------------------------------------------------------------------ */
@@ -237,45 +239,112 @@ const FactCheckSchema = z.object({
   summary: z.string().describe("Two sentences on the overall reliability of the report"),
   claims: z.array(
     z.object({
-      finding: z.number().int().describe("Sequential number of the claim: 1, 2, 3..."),
-      claim: z.string().describe("The core factual claim, shortened to under 25 words"),
+      claim: z.string().describe("The factual claim as stated in the report, shortened to under 30 words"),
+      cited_url: z.string().nullable().describe("The URL the report cites for this claim, or null if it cites none"),
       verdict: z.enum(["verified", "weak", "unsupported"]),
+      quote: z
+        .string()
+        .describe("A sentence copied EXACTLY, word for word, from a source page that supports the claim. Empty string if none exists."),
       confidence: z.number().int().describe("0-100: how confident you are in the verdict"),
-      reason: z.string().describe("One sentence: what in the evidence supports or fails to support it"),
-      source_url: z.string().nullable().describe("The best supporting URL from the evidence, or null"),
+      reason: z.string().describe("One sentence explaining the verdict"),
     }),
   ),
 });
 
 const VERDICT_WEIGHT: Record<ClaimCheck["verdict"], number> = { verified: 1, weak: 0.5, unsupported: 0 };
 
+/** Lowercase, plain quotes, punctuation and spaces collapsed, so a copied quote can be found in page text. */
+function normalize(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[\u2018\u2019\u201c\u201d]/g, "'")
+    .replace(/(\d),(\d)/g, "$1$2")
+    .replace(/[^a-z0-9.%$']+/g, " ")
+    .trim();
+}
+
+function sameUrl(a: string, b: string): boolean {
+  const clean = (u: string) => u.replace(/^https?:\/\/(www\.)?/, "").replace(/[#?].*$/, "").replace(/\/$/, "").toLowerCase();
+  return clean(a) === clean(b);
+}
+
+/** Numbers in the claim (not years), e.g. "11", "8.5", "33%". */
+function keyNumbers(s: string): string[] {
+  return (normalize(s).match(/\d+(\.\d+)?/g) ?? []).filter((n) => !/^(19|20)\d\d$/.test(n));
+}
+
+/**
+ * The model's verdict is not trusted on its own. Code checks that its quote
+ * really appears in the source text, in the page the report cited, and that
+ * the claim's numbers are in the quote. Failed checks lower the verdict.
+ */
+function auditClaim(c: z.infer<typeof FactCheckSchema>["claims"][number], pages: PageText[]): Omit<ClaimCheck, "finding"> {
+  const out = {
+    claim: c.claim,
+    verdict: c.verdict,
+    confidence: Math.max(0, Math.min(100, Math.round(c.confidence))),
+    reason: c.reason,
+    source_url: c.cited_url,
+    quote: c.quote.trim() || undefined,
+    overruled: undefined as string | undefined,
+  };
+  if (out.verdict === "unsupported" || !pages.length) return out;
+  const downgrade = (to: "weak" | "unsupported", why: string) => {
+    if (VERDICT_WEIGHT[to] < VERDICT_WEIGHT[out.verdict]) out.verdict = to;
+    out.overruled = out.overruled ? `${out.overruled} ${why}` : why;
+  };
+
+  const quote = normalize(c.quote);
+  if (quote.length < 15) {
+    downgrade("unsupported", "No supporting quote was given.");
+    return out;
+  }
+  const holder = pages.find((p) => normalize(p.text).includes(quote));
+  if (!holder) {
+    downgrade("unsupported", "The quote does not appear in any source page.");
+    return out;
+  }
+  out.source_url = holder.url;
+  if (!c.cited_url) downgrade("weak", "The report does not cite a source for this claim.");
+  else if (!sameUrl(c.cited_url, holder.url)) downgrade("weak", "The supporting text is in a different source than the one cited.");
+  const missing = keyNumbers(c.claim).filter((n) => !quote.includes(n));
+  if (missing.length) downgrade("weak", `The number(s) ${missing.join(", ")} are not in the supporting quote.`);
+  return out;
+}
+
 export async function runFactChecker(opts: {
   apiKey: string;
   report: string;
   notes: ResearchNote[];
+  pages: PageText[];
   signal?: AbortSignal;
 }): Promise<{ check: FactCheck; usage: Usage }> {
   const usage = emptyUsage();
+  // Check against the original pages when available (independent of the
+  // researchers' notes); fall back to the notes for older saved reports.
+  const evidence = opts.pages.length
+    ? opts.pages.map((p) => `<page url="${p.url}" title="${p.title.replace(/"/g, "'")}">\n${p.text}\n</page>`).join("\n\n")
+    : formatNotes(opts.notes);
+
   const parsed = await jsonGemini({
     apiKey: opts.apiKey,
     usage,
     signal: opts.signal,
-    thinking: ThinkingLevel.LOW,
+    timeoutMs: 100_000,
     schema: jsonSchema(FactCheckSchema),
     parse: (d) => FactCheckSchema.parse(d),
-    system: `You are a strict fact-checking agent. You get a research report and the evidence (research notes with quotes and source links) it was written from.
-Pick the 6-10 most important factual claims in the report (prefer statistics, dates and specific facts, spread across its sections) and check whether the evidence supports each one:
-- verified: the evidence clearly states it, with a matching quote or number.
-- weak: partly supported, overstated, vague, from a single low-quality source, or numbers do not quite match.
-- unsupported: the evidence does not contain it, or contradicts it.
-Judge only against the evidence provided. Be skeptical; do not give credit for plausible-sounding claims that are not in the evidence.`,
-    prompt: `<report>\n${opts.report}\n</report>\n\n<evidence>\n${formatNotes(opts.notes)}\n</evidence>`,
+    system: `You are a strict, independent fact-checking agent. You get a research report and the ORIGINAL web pages its research came from.
+Extract 10-15 factual claims from the report: EVERY statistic in the statistics table and text (numbers, percentages, amounts, dates), plus the most important specific facts from the other sections. Do not pick only easy claims.
+For each claim, look for it in the source pages:
+- verified: a page states the same fact with the same numbers.
+- weak: a page only partly supports it, the numbers differ, it is overstated or generalised, or it is from a clearly low-quality page.
+- unsupported: no page states it.
+Copy the supporting sentence EXACTLY as it appears in the page into "quote" (it will be checked by a program, so do not paraphrase). If there is none, use an empty string and mark the claim unsupported.
+Be skeptical. A plausible claim that is not in the pages is unsupported.`,
+    prompt: `<report>\n${opts.report}\n</report>\n\n<sources>\n${evidence}\n</sources>`,
   });
 
-  const claims: ClaimCheck[] = parsed.claims.map((c) => ({
-    ...c,
-    confidence: Math.max(0, Math.min(100, Math.round(c.confidence))),
-  }));
+  const claims: ClaimCheck[] = parsed.claims.slice(0, 15).map((c, i) => ({ finding: i + 1, ...auditClaim(c, opts.pages) }));
   // The trust score is computed here, not by the model, so it is consistent.
   const score = claims.length
     ? Math.round((claims.reduce((s, c) => s + VERDICT_WEIGHT[c.verdict], 0) / claims.length) * 100)

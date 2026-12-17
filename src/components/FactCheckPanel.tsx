@@ -89,6 +89,14 @@ export default function FactCheckPanel({
                     <div className="p-3">
                       <div className="font-bold">{c.claim}</div>
                       <div className="mt-1 text-sm">{c.reason}</div>
+                      {c.quote && (
+                        <blockquote className="mt-2 border-l-4 border-black pl-3 text-sm italic">“{c.quote}”</blockquote>
+                      )}
+                      {c.overruled && (
+                        <div className="mt-2 inline-block border-2 border-black px-2 py-0.5 font-mono text-[11px] font-bold" style={{ background: "var(--yellow)" }}>
+                          CODE CHECK: {c.overruled}
+                        </div>
+                      )}
                       <div className="mt-2 flex flex-wrap items-center gap-3 font-mono text-[11px] font-bold">
                         <span className="flex items-center gap-1">
                           CONFIDENCE

@@ -297,7 +297,10 @@ export default function Home() {
         planned.plan.subquestions.map((sub) => research(t, sub, total, ac.signal)),
       );
       if (ac.signal.aborted) throw new DOMException("Stopped", "AbortError");
-      const gathered = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+      const fulfilled = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+      // Page text goes only to the fact-checker; notes are sent and saved without it.
+      const pages = fulfilled.flatMap((n) => n.pages ?? []);
+      const gathered = fulfilled.map((n) => ({ id: n.id, question: n.question, notes: n.notes, sources: n.sources }));
       if (gathered.length === 0) {
         const first = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
         throw new Error(`All researchers failed. ${first?.reason?.message ?? ""}`.trim());
@@ -339,7 +342,7 @@ export default function Home() {
       setChecking(true);
       addLog("C", "CHECK", "Checking the key claims against the evidence");
       try {
-        const verified = await postJson<{ check: FactCheck; usage: Usage }>("/api/verify", { report: written, notes: gathered }, ac.signal);
+        const verified = await postJson<{ check: FactCheck; usage: Usage }>("/api/verify", { report: written, notes: gathered, pages }, ac.signal);
         addUsage(total, verified.usage);
         setCheck(verified.check);
         updateAgent("C", { status: "done", detail: `Trust score ${verified.check.score}%` });

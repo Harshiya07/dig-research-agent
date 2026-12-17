@@ -115,9 +115,9 @@ class SlowModelError extends Error {}
  * An abort signal that fires if the user stops the run, or if the model has not
  * started answering in time. Call `started()` once the first data arrives.
  */
-function firstResponseDeadline(user?: AbortSignal) {
+function firstResponseDeadline(user?: AbortSignal, ms = FIRST_RESPONSE_TIMEOUT_MS) {
   const timer = new AbortController();
-  const id = setTimeout(() => timer.abort(new SlowModelError("timeout")), FIRST_RESPONSE_TIMEOUT_MS);
+  const id = setTimeout(() => timer.abort(new SlowModelError("timeout")), ms);
   const signal = user ? AbortSignal.any([user, timer.signal]) : timer.signal;
   return {
     signal,
@@ -254,6 +254,8 @@ export async function jsonGemini<T>(opts: {
   usage: Usage;
   signal?: AbortSignal;
   thinking?: ThinkingLevel;
+  /** How long to wait for the whole answer (non-streaming). */
+  timeoutMs?: number;
 }): Promise<T> {
   const ai = client(opts.apiKey);
   let lastError: unknown;
@@ -261,7 +263,7 @@ export async function jsonGemini<T>(opts: {
   for (const [i, model] of list.entries()) {
     if (i === list.length / 2) await sleep(PAUSE_BEFORE_SECOND_PASS_MS, opts.signal);
     const started = Date.now();
-    const deadline = firstResponseDeadline(opts.signal);
+    const deadline = firstResponseDeadline(opts.signal, opts.timeoutMs);
     try {
       const response = await ai.models.generateContent({
         model,
