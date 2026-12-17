@@ -6,7 +6,7 @@ const FIELDS: { name: KeyName; label: string; placeholder: string; url: string; 
   {
     name: "gemini",
     label: "Google Gemini API key",
-    placeholder: "AIza...",
+    placeholder: "AQ.… or AIza…",
     url: "https://aistudio.google.com/apikey",
     what: "The AI model that plans, writes and fact-checks. Free in Google AI Studio, no card needed.",
   },
