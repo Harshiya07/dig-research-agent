@@ -152,16 +152,3 @@ Keys can come from either place:
 | `/api/verify` | POST | JSON | Report + source pages → claims, verdicts, quotes, trust score |
 | `/api/ask` | POST | NDJSON stream | Question + report blocks → answer, blocks to highlight or a web answer |
 | `/api/config` | GET | JSON | Whether the server has its own keys |
-
-## Limits
-
-- **Free quotas:** a Standard report uses about 7 Gemini requests and 8 Tavily searches. Tavily's free plan has 1,000 searches a month.
-- **Privacy:** on Gemini's free tier, Google may use prompts and responses to improve its products. Do not research private information.
-- **Accuracy:** reports are only as good as the sources found. The fact-check shows how well the report matches its sources, not whether the sources themselves are right.
-
-## Ideas for the future
-
-- Rank sources by credibility and prefer official or academic ones
-- Re-run the fact-check after answers are added to the report
-- PDF export and more diagram types
-- Save reports to a database and share them by link
