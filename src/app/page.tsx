@@ -1,19 +1,44 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import AgentGraph, { type AgentNode } from "@/components/AgentGraph";
+import ChatPanel from "@/components/ChatPanel";
+import FactCheckPanel, { TrustBadge } from "@/components/FactCheckPanel";
+import Markdown from "@/components/Markdown";
+import SettingsModal from "@/components/SettingsModal";
+import { getStoredKey, postJson, postStream, setStoredKey } from "@/lib/client/api";
+import {
+  DEPTH_SETTINGS,
+  type ChatMessage,
+  type Depth,
+  type FactCheck,
+  type Plan,
+  type ResearchNote,
+  type Source,
+  type SubQuestion,
+  type Usage,
+} from "@/lib/types";
 
-type Depth = "quick" | "standard" | "deep";
 type Phase = "idle" | "running" | "done" | "error";
+type LogKind = "SYS" | "PLAN" | "FIND" | "READ" | "WRITE" | "CHECK" | "ERR" | "DONE";
+type LogItem = { id: number; agent: string; kind: LogKind; text: string };
+type Stats = Usage & { elapsedMs: number; agents: number };
 
-type LogItem = { id: number; kind: "SYS" | "FIND" | "READ" | "ERR" | "DONE"; text: string };
-type Source = { title: string; url: string };
-type Stats = { input: number; output: number; searches: number; fetches: number; elapsedMs: number };
-type Saved = { id: string; topic: string; depth: Depth; report: string; sources: Source[]; at: number };
+type Saved = {
+  id: string;
+  topic: string;
+  depth: Depth;
+  plan: Plan;
+  notes: ResearchNote[];
+  report: string;
+  check: FactCheck | null;
+  chat: ChatMessage[];
+  sources: Source[];
+  stats: Stats | null;
+  at: number;
+};
 
-const KEY_STORE = "dig.apiKey";
-const HISTORY_STORE = "dig.history";
+const HISTORY_STORE = "dig.history.v2";
 
 const EXAMPLES = [
   "Is nuclear power cheaper than solar + storage in 2026?",
@@ -22,19 +47,26 @@ const EXAMPLES = [
   "How are countries regulating AI agents right now?",
 ];
 
-const DEPTHS: { id: Depth; name: string; hint: string }[] = [
-  { id: "quick", name: "QUICK", hint: "~3 searches · 1 min" },
-  { id: "standard", name: "STANDARD", hint: "~6 searches · 2 min" },
-  { id: "deep", name: "DEEP", hint: "~10 searches · 4 min" },
-];
-
-const TAG_COLORS: Record<LogItem["kind"], string> = {
+const TAG_COLORS: Record<LogKind, string> = {
   SYS: "var(--white)",
+  PLAN: "var(--pink)",
   FIND: "var(--yellow)",
   READ: "var(--blue)",
+  WRITE: "var(--pink)",
+  CHECK: "var(--white)",
   ERR: "var(--red)",
   DONE: "var(--green)",
 };
+
+const BASE_AGENTS: AgentNode[] = [
+  { id: "P", role: "planner", label: "PLANNER", detail: "Splits the question into research angles", status: "waiting", searches: 0, fetches: 0, sources: 0 },
+  { id: "W", role: "writer", label: "WRITER", detail: "Merges all notes into one cited report", status: "waiting", searches: 0, fetches: 0, sources: 0 },
+  { id: "C", role: "checker", label: "FACT-CHECKER", detail: "Checks every finding against the evidence", status: "waiting", searches: 0, fetches: 0, sources: 0 },
+];
+
+function researcherNode(sub: SubQuestion): AgentNode {
+  return { id: sub.id, role: "researcher", label: sub.angle.toUpperCase() || "RESEARCHER", detail: sub.question, status: "running", searches: 0, fetches: 0, sources: 0 };
+}
 
 function host(url: string) {
   try {
@@ -48,14 +80,29 @@ function slug(s: string) {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "report";
 }
 
+function addUsage(a: Usage, b: Usage) {
+  a.input += b.input;
+  a.output += b.output;
+  a.searches += b.searches;
+  a.fetches += b.fetches;
+}
+
 export default function Home() {
   const [topic, setTopic] = useState("");
   const [depth, setDepth] = useState<Depth>("standard");
   const [phase, setPhase] = useState<Phase>("idle");
+  const [stage, setStage] = useState("");
+  const [agents, setAgents] = useState<AgentNode[]>(BASE_AGENTS);
+  const [plan, setPlan] = useState<Plan | null>(null);
+  const [notes, setNotes] = useState<ResearchNote[]>([]);
   const [log, setLog] = useState<LogItem[]>([]);
   const [sources, setSources] = useState<Source[]>([]);
   const [report, setReport] = useState("");
-  const [thinking, setThinking] = useState("");
+  const [thinking, setThinking] = useState<{ agent: string; text: string } | null>(null);
+  const [check, setCheck] = useState<FactCheck | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState("");
+  const [chat, setChat] = useState<ChatMessage[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [error, setError] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -64,20 +111,24 @@ export default function Home() {
   const [history, setHistory] = useState<Saved[]>([]);
   const [copied, setCopied] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [runTopic, setRunTopic] = useState("");
 
   const abortRef = useRef<AbortController | null>(null);
   const logId = useRef(0);
   const logEnd = useRef<HTMLDivElement>(null);
   const startedAt = useRef(0);
+  const seenSources = useRef(new Set<string>());
+  const thoughts = useRef<Record<string, string>>({});
+  const savedId = useRef<string | null>(null);
 
   // localStorage only exists in the browser, so it is read after hydration.
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setApiKey(localStorage.getItem(KEY_STORE) ?? "");
+    setApiKey(getStoredKey());
     try {
       setHistory(JSON.parse(localStorage.getItem(HISTORY_STORE) ?? "[]"));
     } catch {}
-    fetch("/api/research")
+    fetch("/api/config")
       .then((r) => r.json())
       .then((d) => setServerKey(Boolean(d.serverKey)))
       .catch(() => setServerKey(false));
@@ -93,17 +144,97 @@ export default function Home() {
     return () => clearInterval(t);
   }, [phase]);
 
-  const addLog = useCallback((kind: LogItem["kind"], text: string) => {
-    setLog((l) => [...l, { id: ++logId.current, kind, text }]);
+  const addLog = useCallback((agent: string, kind: LogKind, text: string) => {
+    setLog((l) => [...l, { id: ++logId.current, agent, kind, text }]);
+  }, []);
+
+  const updateAgent = useCallback((id: string, patch: Partial<AgentNode> | ((a: AgentNode) => Partial<AgentNode>)) => {
+    setAgents((list) => list.map((a) => (a.id === id ? { ...a, ...(typeof patch === "function" ? patch(a) : patch) } : a)));
+  }, []);
+
+  const addSource = useCallback((s: Source) => {
+    if (seenSources.current.has(s.url)) return false;
+    seenSources.current.add(s.url);
+    setSources((list) => [...list, s]);
+    return true;
+  }, []);
+
+  const think = useCallback((agent: string, delta: string) => {
+    const t = ((thoughts.current[agent] ?? "") + delta).slice(-800);
+    thoughts.current[agent] = t;
+    setThinking({ agent, text: t });
+  }, []);
+
+  /** Insert or update a report in browser history. */
+  const persist = useCallback((entry: Partial<Saved> & { id: string }) => {
+    setHistory((h) => {
+      const existing = h.find((x) => x.id === entry.id);
+      const merged = { ...(existing ?? {}), ...entry } as Saved;
+      const next = [merged, ...h.filter((x) => x.id !== entry.id)].slice(0, 12);
+      try {
+        localStorage.setItem(HISTORY_STORE, JSON.stringify(next));
+      } catch {
+        // Storage full: keep the in-memory list anyway.
+      }
+      return next;
+    });
   }, []);
 
   const saveKey = (k: string) => {
     setApiKey(k);
-    if (k) localStorage.setItem(KEY_STORE, k);
-    else localStorage.removeItem(KEY_STORE);
+    setStoredKey(k);
   };
 
   const needsKey = serverKey === false && !apiKey;
+
+  /** One researcher agent: streams its progress and returns its notes. */
+  async function research(t: string, sub: SubQuestion, total: Usage, signal: AbortSignal): Promise<ResearchNote> {
+    let note: ResearchNote | null = null;
+    try {
+      await postStream(
+        "/api/research",
+        { topic: t, depth, sub },
+        (e) => {
+          switch (e.type) {
+            case "search":
+              addLog(sub.id, "FIND", e.query);
+              updateAgent(sub.id, (a) => ({ searches: a.searches + 1 }));
+              break;
+            case "fetch":
+              addLog(sub.id, "READ", e.url);
+              updateAgent(sub.id, (a) => ({ fetches: a.fetches + 1 }));
+              break;
+            case "source":
+              addSource({ title: e.title, url: e.url });
+              updateAgent(sub.id, (a) => ({ sources: a.sources + 1 }));
+              break;
+            case "thinking":
+              think(sub.id, e.text);
+              break;
+            case "status":
+              addLog(sub.id, "SYS", e.text);
+              break;
+            case "result":
+              note = e.data as ResearchNote;
+              break;
+            case "done":
+              addUsage(total, e.usage);
+              break;
+          }
+        },
+        signal,
+      );
+      if (!note) throw new Error("No notes returned.");
+      updateAgent(sub.id, { status: "done" });
+      addLog(sub.id, "DONE", "Notes handed to the writer");
+      return note;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed";
+      updateAgent(sub.id, { status: "error" });
+      addLog(sub.id, "ERR", msg);
+      throw err;
+    }
+  }
 
   async function run(e?: React.FormEvent) {
     e?.preventDefault();
@@ -114,127 +245,152 @@ export default function Home() {
       return;
     }
 
+    // Reset the workspace.
     setPhase("running");
+    setRunTopic(t);
+    setAgents(BASE_AGENTS.map((a) => (a.id === "P" ? { ...a, status: "running" } : a)));
+    setPlan(null);
+    setNotes([]);
     setLog([]);
     setSources([]);
     setReport("");
-    setThinking("");
+    setThinking(null);
+    setCheck(null);
+    setCheckError("");
+    setChecking(false);
+    setChat([]);
     setStats(null);
     setError("");
     setElapsed(0);
+    seenSources.current = new Set();
+    thoughts.current = {};
     startedAt.current = Date.now();
+    savedId.current = null;
 
     const ac = new AbortController();
     abortRef.current = ac;
-
-    let finalReport = "";
-    const found: Source[] = [];
-    let failed = false;
+    const total: Usage = { input: 0, output: 0, searches: 0, fetches: 0 };
+    let agentCount = 1;
+    const finish = (s: Partial<Stats> = {}) =>
+      setStats({ ...total, elapsedMs: Date.now() - startedAt.current, agents: agentCount, ...s });
 
     try {
-      const res = await fetch("/api/research", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(apiKey ? { "x-user-api-key": apiKey } : {}),
+      // 1. PLANNER
+      setStage("Planning");
+      addLog("P", "PLAN", "Breaking the question into research angles");
+      const planned = await postJson<{ plan: Plan; usage: Usage }>("/api/plan", { topic: t, depth }, ac.signal);
+      addUsage(total, planned.usage);
+      setPlan(planned.plan);
+      updateAgent("P", { status: "done", detail: planned.plan.approach });
+      planned.plan.subquestions.forEach((s) => addLog("P", "PLAN", `${s.id} → ${s.question}`));
+
+      // 2. RESEARCHERS, all in parallel
+      setStage("Researching");
+      agentCount += planned.plan.subquestions.length;
+      setAgents((list) => [...list, ...planned.plan.subquestions.map(researcherNode)]);
+      const results = await Promise.allSettled(
+        planned.plan.subquestions.map((sub) => research(t, sub, total, ac.signal)),
+      );
+      if (ac.signal.aborted) throw new DOMException("Stopped", "AbortError");
+      const gathered = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+      if (gathered.length === 0) {
+        const first = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+        throw new Error(`All researchers failed. ${first?.reason?.message ?? ""}`.trim());
+      }
+      setNotes(gathered);
+
+      // 3. WRITER
+      setStage("Writing");
+      agentCount++;
+      updateAgent("W", { status: "running" });
+      addLog("W", "WRITE", `Writing the report from ${gathered.length} sets of notes`);
+      let written = "";
+      await postStream(
+        "/api/write",
+        { topic: t, plan: planned.plan, notes: gathered },
+        (ev) => {
+          if (ev.type === "text") {
+            written += ev.text;
+            setReport(written);
+          } else if (ev.type === "thinking") think("W", ev.text);
+          else if (ev.type === "status") addLog("W", "SYS", ev.text);
+          else if (ev.type === "done") addUsage(total, ev.usage);
         },
-        body: JSON.stringify({ topic: t, depth }),
-        signal: ac.signal,
-      });
-      if (!res.ok || !res.body) {
-        const d = await res.json().catch(() => ({}));
-        throw new Error(d.error || `Request failed (${res.status})`);
+        ac.signal,
+      );
+      if (!written.trim()) throw new Error("The writer returned an empty report.");
+      updateAgent("W", { status: "done" });
+      addLog("W", "DONE", "Report written");
+      setThinking(null);
+
+      const id = String(Date.now());
+      savedId.current = id;
+      const sourceList = [...seenSources.current].map((url) => ({ url, title: host(url) }));
+      persist({ id, topic: t, depth, plan: planned.plan, notes: gathered, report: written, check: null, chat: [], sources: sourceList, stats: null, at: Date.now() });
+
+      // 4. FACT-CHECKER (a failure here does not lose the report)
+      setStage("Fact-checking");
+      agentCount++;
+      updateAgent("C", { status: "running" });
+      setChecking(true);
+      addLog("C", "CHECK", "Checking every key finding against the evidence");
+      try {
+        const verified = await postJson<{ check: FactCheck; usage: Usage }>("/api/verify", { report: written, notes: gathered }, ac.signal);
+        addUsage(total, verified.usage);
+        setCheck(verified.check);
+        updateAgent("C", { status: "done", detail: `Trust score ${verified.check.score}%` });
+        addLog("C", "DONE", `Trust score ${verified.check.score}% across ${verified.check.claims.length} findings`);
+        persist({ id, check: verified.check });
+      } catch (err) {
+        if (ac.signal.aborted) throw err;
+        const msg = err instanceof Error ? err.message : "Failed";
+        setCheckError(msg);
+        updateAgent("C", { status: "error" });
+        addLog("C", "ERR", msg);
+      } finally {
+        setChecking(false);
       }
 
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() ?? "";
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const ev = JSON.parse(line);
-          switch (ev.type) {
-            case "status":
-              addLog("SYS", ev.text);
-              break;
-            case "thinking":
-              setThinking((s) => (s + ev.text).slice(-1200));
-              break;
-            case "search":
-              addLog("FIND", ev.query);
-              break;
-            case "fetch":
-              addLog("READ", ev.url);
-              break;
-            case "source":
-              found.push({ title: ev.title, url: ev.url });
-              setSources((s) => [...s, { title: ev.title, url: ev.url }]);
-              break;
-            case "text":
-              finalReport += ev.text;
-              setReport((r) => r + ev.text);
-              break;
-            case "done":
-              setStats({ ...ev.usage, elapsedMs: ev.elapsedMs });
-              addLog("DONE", `Report ready in ${(ev.elapsedMs / 1000).toFixed(0)}s`);
-              break;
-            case "error":
-              failed = true;
-              setError(ev.message);
-              addLog("ERR", ev.message);
-              break;
-          }
-        }
-      }
+      finish();
+      const finalStats = { ...total, elapsedMs: Date.now() - startedAt.current, agents: agentCount };
+      persist({ id, stats: finalStats });
+      addLog("SYS", "DONE", `Finished in ${(finalStats.elapsedMs / 1000).toFixed(0)}s`);
+      setPhase("done");
     } catch (err) {
-      failed = true;
       const msg =
-        err instanceof DOMException && err.name === "AbortError"
-          ? "Stopped by you."
-          : err instanceof Error
-            ? err.message
-            : "Something went wrong.";
+        err instanceof Error && err.name === "AbortError" ? "Stopped by you." : err instanceof Error ? err.message : "Something went wrong.";
       setError(msg);
-      addLog("ERR", msg);
+      addLog("SYS", "ERR", msg);
+      setAgents((list) => list.map((a) => (a.status === "running" ? { ...a, status: "error" } : a)));
+      setChecking(false);
+      finish();
+      setPhase(savedId.current ? "done" : "error");
     } finally {
       abortRef.current = null;
-      setPhase(failed && !finalReport ? "error" : "done");
-      if (finalReport.trim()) {
-        const entry: Saved = {
-          id: String(Date.now()),
-          topic: t,
-          depth,
-          report: finalReport,
-          sources: found,
-          at: Date.now(),
-        };
-        setHistory((h) => {
-          const next = [entry, ...h].slice(0, 12);
-          localStorage.setItem(HISTORY_STORE, JSON.stringify(next));
-          return next;
-        });
-      }
+      setStage("");
     }
-  }
-
-  function stop() {
-    abortRef.current?.abort();
   }
 
   function openSaved(s: Saved) {
     setTopic(s.topic);
+    setRunTopic(s.topic);
     setDepth(s.depth);
+    setPlan(s.plan);
+    setNotes(s.notes);
     setReport(s.report);
-    setSources(s.sources);
-    setLog([{ id: ++logId.current, kind: "SYS", text: `Loaded saved report from ${new Date(s.at).toLocaleString()}` }]);
-    setStats(null);
-    setThinking("");
+    setCheck(s.check);
+    setCheckError("");
+    setChat(s.chat ?? []);
+    setSources(s.sources ?? []);
+    setStats(s.stats);
+    setThinking(null);
     setError("");
+    setAgents([
+      ...BASE_AGENTS.map((a) => ({ ...a, status: "done" as const })),
+      ...s.plan.subquestions.map((q) => ({ ...researcherNode(q), status: "done" as const })),
+    ]);
+    setLog([{ id: ++logId.current, agent: "SYS", kind: "SYS", text: `Loaded saved report from ${new Date(s.at).toLocaleString()}` }]);
+    savedId.current = s.id;
     setPhase("done");
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -247,6 +403,12 @@ export default function Home() {
     });
   }
 
+  function onChat(messages: ChatMessage[]) {
+    setChat(messages);
+    const last = messages[messages.length - 1];
+    if (savedId.current && last?.role === "assistant" && last.content) persist({ id: savedId.current, chat: messages });
+  }
+
   async function copy() {
     await navigator.clipboard.writeText(report);
     setCopied(true);
@@ -257,18 +419,17 @@ export default function Home() {
     const blob = new Blob([report], { type: "text/markdown" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${slug(topic)}.md`;
+    a.download = `${slug(runTopic)}.md`;
     a.click();
     URL.revokeObjectURL(a.href);
   }
 
   const running = phase === "running";
-  const showWork = phase !== "idle";
-  const marquee = "SEARCH ▲ READ ▲ COMPARE ▲ CITE ▲ REPORT ▲ NO FLUFF ▲ SOURCES OR IT DIDN'T HAPPEN ▲ ";
+  const writing = running && stage === "Writing";
+  const marquee = "PLAN ▲ RESEARCH IN PARALLEL ▲ WRITE ▲ FACT-CHECK ▲ ASK FOLLOW-UPS ▲ SOURCES OR IT DIDN'T HAPPEN ▲ ";
 
   return (
     <main className="min-h-screen pb-16">
-      {/* marquee */}
       <div className="marquee font-mono text-sm font-bold no-print" aria-hidden>
         <div className="marquee-track">{marquee.repeat(8)}</div>
       </div>
@@ -281,12 +442,15 @@ export default function Home() {
               DIG<span style={{ color: "var(--pink)" }}>.</span>
             </h1>
             <p className="mt-3 max-w-xl font-mono text-sm font-bold uppercase">
-              An AI research agent. Give it a question → it searches the web, reads the sources,
-              compares them and writes you a cited report.
+              A team of AI agents that researches any question: a planner splits it up, researchers search the web in
+              parallel, a writer drafts a cited report and a fact-checker grades every claim.
             </p>
           </div>
           <div className="flex items-center gap-3">
-            <span className="label" style={{ background: serverKey || apiKey ? "var(--green)" : "var(--red)", color: "var(--ink)", border: "2px solid var(--ink)" }}>
+            <span
+              className="label"
+              style={{ background: serverKey || apiKey ? "var(--green)" : "var(--red)", color: "var(--ink)", border: "2px solid var(--ink)" }}
+            >
               {serverKey === null ? "…" : serverKey || apiKey ? "● KEY READY" : "● NO KEY"}
             </span>
             <button className="btn btn-yellow" onClick={() => setShowSettings(true)}>
@@ -296,7 +460,7 @@ export default function Home() {
         </header>
 
         {/* query */}
-        <form onSubmit={run} className="box p-5 sm:p-7 no-print" style={{ background: "var(--white)" }}>
+        <form onSubmit={run} className="box p-5 sm:p-7 no-print">
           <div className="mb-3 flex items-center justify-between">
             <span className="label">01 / Your question</span>
             <span className="font-mono text-xs font-bold">{topic.length}/500</span>
@@ -323,31 +487,31 @@ export default function Home() {
 
           <div className="mt-6 flex flex-wrap items-end justify-between gap-5">
             <div>
-              <span className="label mb-2">02 / Depth</span>
-              <div className="mt-2 flex border-[3px] border-black" role="radiogroup">
-                {DEPTHS.map((d, i) => (
+              <span className="label">02 / Depth</span>
+              <div className="mt-2 flex border-[3px] border-black" role="radiogroup" aria-label="Research depth">
+                {(Object.keys(DEPTH_SETTINGS) as Depth[]).map((d, i) => (
                   <button
                     type="button"
-                    key={d.id}
+                    key={d}
                     role="radio"
-                    aria-checked={depth === d.id}
+                    aria-checked={depth === d}
                     disabled={running}
-                    onClick={() => setDepth(d.id)}
+                    onClick={() => setDepth(d)}
                     className="px-4 py-2 text-left font-mono"
                     style={{
-                      background: depth === d.id ? "var(--ink)" : "var(--white)",
-                      color: depth === d.id ? "var(--yellow)" : "var(--ink)",
+                      background: depth === d ? "var(--ink)" : "var(--white)",
+                      color: depth === d ? "var(--yellow)" : "var(--ink)",
                       borderLeft: i ? "3px solid var(--ink)" : undefined,
                     }}
                   >
-                    <div className="text-sm font-extrabold">{d.name}</div>
-                    <div className="text-[11px] opacity-80">{d.hint}</div>
+                    <div className="text-sm font-extrabold">{DEPTH_SETTINGS[d].label}</div>
+                    <div className="text-[11px] opacity-80">{DEPTH_SETTINGS[d].hint}</div>
                   </button>
                 ))}
               </div>
             </div>
             {running ? (
-              <button type="button" className="btn btn-big btn-ink" onClick={stop}>
+              <button type="button" className="btn btn-big btn-ink" onClick={() => abortRef.current?.abort()}>
                 ■ Stop
               </button>
             ) : (
@@ -358,143 +522,157 @@ export default function Home() {
           </div>
         </form>
 
-        {/* progress bar */}
-        {running && <div className="stripes mt-6 h-4 border-[3px] border-black no-print" />}
+        {phase !== "idle" && (
+          <>
+            <div className="mt-8 no-print">
+              <AgentGraph agents={agents} />
+            </div>
+            {running && (
+              <div className="stripes mt-4 flex h-8 items-center border-[3px] border-black no-print">
+                <span className="ml-3 bg-black px-2 font-mono text-xs font-extrabold text-[var(--yellow)]">
+                  {stage.toUpperCase()} · {(elapsed / 1000).toFixed(0)}s
+                </span>
+              </div>
+            )}
 
-        {/* workspace */}
-        {showWork && (
-          <section className="mt-8 grid gap-8 lg:grid-cols-[380px_1fr]">
-            {/* left column */}
-            <aside className="flex flex-col gap-8 no-print">
-              <div className="box">
-                <div className="flex items-center justify-between border-b-[3px] border-black px-4 py-3" style={{ background: "var(--yellow)" }}>
-                  <span className="font-display text-lg">AGENT LOG</span>
-                  <span className="font-mono text-sm font-bold">
-                    {running ? `${(elapsed / 1000).toFixed(0)}s` : stats ? `${(stats.elapsedMs / 1000).toFixed(0)}s` : ""}
-                  </span>
-                </div>
-                <div className="scroll-thin max-h-[340px] overflow-y-auto">
-                  {log.length === 0 && <div className="p-4 font-mono text-sm blink">Booting agent</div>}
-                  {log.map((l) => (
-                    <div key={l.id} className="log-row">
-                      <div className="log-tag" style={{ background: TAG_COLORS[l.kind], color: l.kind === "READ" ? "var(--white)" : "var(--ink)" }}>
-                        {l.kind}
+            <section className="mt-8 grid gap-8 lg:grid-cols-[360px_1fr]">
+              {/* left column */}
+              <aside className="flex min-w-0 flex-col gap-8 no-print">
+                <div className="box">
+                  <div className="flex items-center justify-between border-b-[3px] border-black px-4 py-3" style={{ background: "var(--yellow)" }}>
+                    <span className="font-display text-lg">AGENT LOG</span>
+                    <span className="font-mono text-sm font-bold">{log.length}</span>
+                  </div>
+                  <div className="scroll-thin max-h-[360px] overflow-y-auto">
+                    {log.map((l) => (
+                      <div key={l.id} className="log-row" style={{ gridTemplateColumns: "40px 58px 1fr" }}>
+                        <div className="log-tag" style={{ background: "var(--ink)", color: "var(--yellow)" }}>
+                          {l.agent === "SYS" ? "··" : l.agent}
+                        </div>
+                        <div className="log-tag" style={{ background: TAG_COLORS[l.kind], color: l.kind === "READ" || l.kind === "ERR" ? "var(--white)" : "var(--ink)" }}>
+                          {l.kind}
+                        </div>
+                        <div className="log-text">{l.text}</div>
                       </div>
-                      <div className="log-text">{l.text}</div>
+                    ))}
+                    <div ref={logEnd} />
+                  </div>
+                </div>
+
+                {running && (
+                  <div className="box" style={{ background: "var(--ink)", color: "var(--green)" }}>
+                    <div className="border-b-[3px] px-4 py-2 font-mono text-xs font-bold uppercase" style={{ borderColor: "var(--green)" }}>
+                      &gt; {thinking ? `${thinking.agent} is thinking` : "agents thinking"}
                     </div>
-                  ))}
-                  <div ref={logEnd} />
-                </div>
-              </div>
-
-              {(running || thinking) && (
-                <div className="box" style={{ background: "var(--ink)", color: "var(--green)" }}>
-                  <div className="border-b-[3px] px-4 py-2 font-mono text-xs font-bold uppercase" style={{ borderColor: "var(--green)" }}>
-                    &gt; agent thinking
-                  </div>
-                  <p className={`p-4 font-mono text-xs leading-relaxed ${running ? "blink" : ""}`}>
-                    {thinking ? "…" + thinking.slice(-480) : "planning research strategy"}
-                  </p>
-                </div>
-              )}
-
-              <div className="box">
-                <div className="flex items-center justify-between border-b-[3px] border-black px-4 py-3" style={{ background: "var(--blue)", color: "var(--white)" }}>
-                  <span className="font-display text-lg">SOURCES</span>
-                  <span className="font-mono text-sm font-bold">{sources.length}</span>
-                </div>
-                <ol className="scroll-thin max-h-[420px] overflow-y-auto">
-                  {sources.length === 0 && <li className="p-4 font-mono text-sm opacity-70">Nothing yet.</li>}
-                  {sources.map((s, i) => (
-                    <li key={s.url} className="border-b-2 border-black last:border-b-0">
-                      <a href={s.url} target="_blank" rel="noopener noreferrer" className="flex gap-3 p-3 hover:bg-[var(--yellow)]">
-                        <span className="font-mono text-xs font-extrabold">{String(i + 1).padStart(2, "0")}</span>
-                        <span className="min-w-0">
-                          <span className="block truncate text-sm font-bold">{s.title}</span>
-                          <span className="block truncate font-mono text-[11px] opacity-70">{host(s.url)}</span>
-                        </span>
-                      </a>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            </aside>
-
-            {/* report */}
-            <article className="box min-w-0 self-start">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b-[3px] border-black px-5 py-3 no-print" style={{ background: "var(--pink)" }}>
-                <span className="font-display text-lg">REPORT</span>
-                <div className="flex gap-2">
-                  <button className="btn py-1.5 text-xs" onClick={copy} disabled={!report || running}>
-                    {copied ? "Copied!" : "Copy MD"}
-                  </button>
-                  <button className="btn py-1.5 text-xs" onClick={download} disabled={!report || running}>
-                    ↓ .md
-                  </button>
-                  <button className="btn py-1.5 text-xs" onClick={() => window.print()} disabled={!report || running}>
-                    Print / PDF
-                  </button>
-                </div>
-              </div>
-
-              <div className="p-5 sm:p-8">
-                {error && (
-                  <div className="mb-5 border-[3px] border-black p-4 font-mono text-sm font-bold" style={{ background: "var(--red)", color: "var(--white)" }}>
-                    ✖ {error}
-                  </div>
-                )}
-                {report ? (
-                  <div className={`report ${running ? "blink" : ""}`}>
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
-                      components={{
-                        a: ({ href, children }) => (
-                          <a href={href} target="_blank" rel="noopener noreferrer">
-                            {children}
-                          </a>
-                        ),
-                      }}
-                    >
-                      {report}
-                    </ReactMarkdown>
-                  </div>
-                ) : running ? (
-                  <div className="py-16 text-center">
-                    <div className="font-display text-4xl sm:text-6xl">DIGGING…</div>
-                    <p className="mt-4 font-mono text-sm font-bold uppercase">
-                      The agent is researching. The report streams in here once it has read enough.
+                    <p className="blink p-4 font-mono text-xs leading-relaxed">
+                      {thinking ? "…" + thinking.text.slice(-420) : "waiting for the first thoughts"}
                     </p>
-                    <div className="mt-8 grid grid-cols-3 gap-3 font-mono text-xs font-bold">
-                      <Stat label="searches" value={log.filter((l) => l.kind === "FIND").length} />
-                      <Stat label="pages read" value={log.filter((l) => l.kind === "READ").length} />
-                      <Stat label="sources" value={sources.length} />
-                    </div>
                   </div>
-                ) : (
-                  !error && <p className="font-mono text-sm">No report.</p>
                 )}
-              </div>
 
-              {stats && (
-                <div className="grid grid-cols-2 border-t-[3px] border-black font-mono text-xs font-bold sm:grid-cols-4 no-print">
-                  <Cell label="time" value={`${(stats.elapsedMs / 1000).toFixed(0)}s`} />
-                  <Cell label="searches" value={stats.searches} />
-                  <Cell label="pages read" value={stats.fetches} />
-                  <Cell label="tokens" value={(stats.input + stats.output).toLocaleString()} />
+                <div className="box">
+                  <div className="flex items-center justify-between border-b-[3px] border-black px-4 py-3" style={{ background: "var(--blue)", color: "var(--white)" }}>
+                    <span className="font-display text-lg">SOURCES</span>
+                    <span className="font-mono text-sm font-bold">{sources.length}</span>
+                  </div>
+                  <ol className="scroll-thin max-h-[420px] overflow-y-auto">
+                    {sources.length === 0 && <li className="p-4 font-mono text-sm opacity-70">Nothing yet.</li>}
+                    {sources.map((s, i) => (
+                      <li key={s.url} className="border-b-2 border-black last:border-b-0">
+                        <a href={s.url} target="_blank" rel="noopener noreferrer" className="flex gap-3 p-3 hover:bg-[var(--yellow)]">
+                          <span className="font-mono text-xs font-extrabold">{String(i + 1).padStart(2, "0")}</span>
+                          <span className="min-w-0">
+                            <span className="block truncate text-sm font-bold">{s.title}</span>
+                            <span className="block truncate font-mono text-[11px] opacity-70">{host(s.url)}</span>
+                          </span>
+                        </a>
+                      </li>
+                    ))}
+                  </ol>
                 </div>
-              )}
-            </article>
-          </section>
+              </aside>
+
+              {/* report */}
+              <article className="box min-w-0 self-start">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b-[3px] border-black px-5 py-3 no-print" style={{ background: "var(--pink)" }}>
+                  <span className="font-display text-lg">REPORT</span>
+                  <div className="flex gap-2">
+                    <button className="btn py-1.5 text-xs" onClick={copy} disabled={!report || writing}>
+                      {copied ? "Copied!" : "Copy MD"}
+                    </button>
+                    <button className="btn py-1.5 text-xs" onClick={download} disabled={!report || writing}>
+                      ↓ .md
+                    </button>
+                    <button className="btn py-1.5 text-xs" onClick={() => window.print()} disabled={!report || writing}>
+                      Print / PDF
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-5 sm:p-8">
+                  {error && (
+                    <div className="mb-5 border-[3px] border-black p-4 font-mono text-sm font-bold" style={{ background: "var(--red)", color: "var(--white)" }}>
+                      ✖ {error}
+                    </div>
+                  )}
+                  {check && (
+                    <div className="mb-5">
+                      <TrustBadge check={check} />
+                    </div>
+                  )}
+                  {report ? (
+                    <div className={`report ${writing ? "blink" : ""}`}>
+                      <Markdown>{report}</Markdown>
+                    </div>
+                  ) : running ? (
+                    <div className="py-14 text-center">
+                      <div className="font-display text-4xl sm:text-6xl">{stage.toUpperCase() || "DIGGING"}…</div>
+                      {plan && (
+                        <div className="mx-auto mt-6 max-w-xl text-left">
+                          <div className="font-display text-xl">{plan.title}</div>
+                          <p className="mt-1 text-sm">{plan.approach}</p>
+                        </div>
+                      )}
+                      <div className="mt-8 grid grid-cols-3 gap-3 font-mono text-xs font-bold">
+                        <Stat label="searches" value={log.filter((l) => l.kind === "FIND").length} />
+                        <Stat label="pages read" value={log.filter((l) => l.kind === "READ").length} />
+                        <Stat label="sources" value={sources.length} />
+                      </div>
+                    </div>
+                  ) : (
+                    !error && <p className="font-mono text-sm">No report.</p>
+                  )}
+                </div>
+
+                {report && !writing && (checking || check || checkError) && (
+                  <FactCheckPanel check={check} running={checking} error={checkError} />
+                )}
+
+                {report && phase === "done" && (
+                  <ChatPanel topic={runTopic} report={report} notes={notes} messages={chat} onMessages={onChat} />
+                )}
+
+                {stats && (
+                  <div className="grid grid-cols-2 border-t-[3px] border-black font-mono text-xs font-bold sm:grid-cols-5 no-print">
+                    <Cell label="time" value={`${(stats.elapsedMs / 1000).toFixed(0)}s`} />
+                    <Cell label="agents" value={stats.agents} />
+                    <Cell label="searches" value={stats.searches} />
+                    <Cell label="pages read" value={stats.fetches} />
+                    <Cell label="tokens" value={(stats.input + stats.output).toLocaleString()} />
+                  </div>
+                )}
+              </article>
+            </section>
+          </>
         )}
 
-        {/* how it works (idle) */}
         {phase === "idle" && (
           <section className="mt-10 grid gap-6 sm:grid-cols-2 lg:grid-cols-4 no-print">
             {[
-              ["01", "PLAN", "Breaks your question into search angles.", "var(--yellow)"],
-              ["02", "SEARCH", "Runs live web searches from several directions.", "var(--pink)"],
-              ["03", "READ", "Opens the best pages and reads them in full.", "var(--blue)"],
-              ["04", "REPORT", "Compares sources and writes a cited report.", "var(--green)"],
+              ["01", "PLAN", "A planner agent splits your question into research angles.", "var(--yellow)"],
+              ["02", "RESEARCH", "One researcher agent per angle searches and reads the web, all in parallel.", "var(--pink)"],
+              ["03", "WRITE", "A writer agent merges the notes into one cited report.", "var(--blue)"],
+              ["04", "VERIFY", "A fact-checker grades every finding. Then ask follow-up questions.", "var(--green)"],
             ].map(([n, t, d, c]) => (
               <div key={n} className="box p-5" style={{ background: c, color: c === "var(--blue)" ? "var(--white)" : "var(--ink)" }}>
                 <div className="font-mono text-sm font-bold">{n}</div>
@@ -505,22 +683,28 @@ export default function Home() {
           </section>
         )}
 
-        {/* history */}
         {history.length > 0 && (
           <section className="mt-12 no-print">
-            <span className="label" style={{ fontSize: 14 }}>Past digs · saved in this browser</span>
+            <span className="label" style={{ fontSize: 14 }}>
+              Past digs · saved in this browser
+            </span>
             <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {history.map((h) => (
                 <div key={h.id} className="box flex flex-col p-4">
-                  <button className="text-left" onClick={() => openSaved(h)}>
+                  <button className="text-left" onClick={() => openSaved(h)} disabled={running}>
                     <div className="font-mono text-[11px] font-bold uppercase opacity-70">
-                      {new Date(h.at).toLocaleDateString()} · {h.depth} · {h.sources.length} sources
+                      {new Date(h.at).toLocaleDateString()} · {h.depth} · {h.sources?.length ?? 0} sources
+                      {h.check ? ` · trust ${h.check.score}%` : ""}
                     </div>
                     <div className="mt-1 line-clamp-2 font-bold hover:underline">{h.topic}</div>
                   </button>
                   <div className="mt-3 flex gap-2">
-                    <button className="btn py-1 text-xs" onClick={() => openSaved(h)}>Open</button>
-                    <button className="btn py-1 text-xs" onClick={() => deleteSaved(h.id)}>Delete</button>
+                    <button className="btn py-1 text-xs" onClick={() => openSaved(h)} disabled={running}>
+                      Open
+                    </button>
+                    <button className="btn py-1 text-xs" onClick={() => deleteSaved(h.id)}>
+                      Delete
+                    </button>
                   </div>
                 </div>
               ))}
@@ -529,39 +713,12 @@ export default function Home() {
         )}
 
         <footer className="mt-16 border-t-[3px] border-black pt-4 font-mono text-xs font-bold uppercase no-print">
-          DIG · research agent · web search + web fetch · reports can be wrong — check the sources.
+          DIG · multi-agent research · reports can be wrong, so check the sources and the fact-check.
         </footer>
       </div>
 
-      {/* settings modal */}
       {showSettings && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setShowSettings(false)}>
-          <div className="box w-full max-w-lg p-6" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-3xl">SETTINGS</h2>
-              <button className="btn py-1 text-xs" onClick={() => setShowSettings(false)}>✕</button>
-            </div>
-            <p className="mt-4 text-sm">
-              {serverKey
-                ? "This server already has an API key, so this is optional. A key entered here is used instead."
-                : "This deployment has no server API key. Paste your own Anthropic API key to run the agent."}{" "}
-              It is stored only in this browser&apos;s localStorage and sent only to this app&apos;s own API route.
-            </p>
-            <label className="mt-5 block font-mono text-xs font-bold uppercase">Anthropic API key</label>
-            <input
-              className="input mt-2 font-mono text-sm"
-              type="password"
-              autoComplete="off"
-              placeholder="sk-ant-..."
-              value={apiKey}
-              onChange={(e) => saveKey(e.target.value.trim())}
-            />
-            <div className="mt-5 flex justify-between gap-3">
-              <button className="btn" onClick={() => saveKey("")} disabled={!apiKey}>Clear key</button>
-              <button className="btn btn-pink" onClick={() => setShowSettings(false)}>Done</button>
-            </div>
-          </div>
-        </div>
+        <SettingsModal serverKey={serverKey} apiKey={apiKey} onKey={saveKey} onClose={() => setShowSettings(false)} />
       )}
     </main>
   );
@@ -578,7 +735,7 @@ function Stat({ label, value }: { label: string; value: number }) {
 
 function Cell({ label, value }: { label: string; value: string | number }) {
   return (
-    <div className="border-r-[3px] border-black px-4 py-3 last:border-r-0">
+    <div className="border-r-[3px] border-b-[3px] border-black px-4 py-3 sm:border-b-0 last:border-r-0">
       <div className="uppercase opacity-70">{label}</div>
       <div className="text-lg">{value}</div>
     </div>

@@ -1,72 +1,31 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { connection } from "next/server";
-import { runResearch, type AgentEvent, type Depth } from "@/lib/agent";
+import { runResearcher } from "@/lib/server/agents";
+import { makeClient, ndjsonResponse, noKeyResponse, readJson, resolveApiKey } from "@/lib/server/llm";
+import { bad, depthOf, str, topicOf } from "@/lib/server/validate";
 
 export const maxDuration = 300;
 
-const DEPTHS: Depth[] = ["quick", "standard", "deep"];
-
-export async function GET() {
-  await connection();
-  return Response.json({ serverKey: Boolean(process.env.ANTHROPIC_API_KEY) });
-}
-
+/** Researcher agent: investigates one sub-question, streaming progress as NDJSON. */
 export async function POST(req: Request) {
-  let body: { topic?: unknown; depth?: unknown };
-  try {
-    body = await req.json();
-  } catch {
-    return Response.json({ error: "Invalid JSON body" }, { status: 400 });
-  }
+  const body = await readJson<{ topic?: unknown; depth?: unknown; sub?: { id?: unknown; question?: unknown; angle?: unknown } }>(req);
+  if (body instanceof Response) return body;
+  const topic = topicOf(body.topic);
+  const id = str(body.sub?.id, 10);
+  const question = str(body.sub?.question, 600);
+  if (!topic || !id || !question) return bad("Missing topic or sub-question.");
+  const key = resolveApiKey(req);
+  if (!key) return noKeyResponse();
 
-  const topic = typeof body.topic === "string" ? body.topic.trim() : "";
-  const depth = DEPTHS.includes(body.depth as Depth) ? (body.depth as Depth) : "standard";
-  if (topic.length < 3 || topic.length > 500) {
-    return Response.json({ error: "Topic must be 3–500 characters." }, { status: 400 });
-  }
-
-  const userKey = req.headers.get("x-user-api-key")?.trim() || undefined;
-  if (!userKey && !process.env.ANTHROPIC_API_KEY) {
-    return Response.json(
-      { error: "No API key. Add your Anthropic API key in settings." },
-      { status: 401 },
-    );
-  }
-
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream({
-    async start(controller) {
-      const emit = (e: AgentEvent) => {
-        try {
-          controller.enqueue(encoder.encode(JSON.stringify(e) + "\n"));
-        } catch {
-          // client went away
-        }
-      };
-      try {
-        await runResearch({ topic, depth, apiKey: userKey, signal: req.signal, emit });
-      } catch (err) {
-        let message = "Something went wrong.";
-        if (err instanceof Anthropic.AuthenticationError) message = "Invalid API key.";
-        else if (err instanceof Anthropic.RateLimitError) message = "Rate limited. Try again shortly.";
-        else if (err instanceof Anthropic.BadRequestError) message = `Bad request: ${err.message}`;
-        else if (err instanceof Anthropic.APIError) message = `API error ${err.status}: ${err.message}`;
-        else if (err instanceof Error && err.name === "AbortError") message = "Stopped.";
-        else if (err instanceof Error) message = err.message;
-        emit({ type: "error", message });
-      } finally {
-        try {
-          controller.close();
-        } catch {}
-      }
-    },
-  });
-
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "application/x-ndjson; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      "X-Accel-Buffering": "no",
-    },
+  const sub = { id, question, angle: str(body.sub?.angle, 80) ?? "" };
+  return ndjsonResponse(async (emit) => {
+    const { note, usage } = await runResearcher({
+      client: makeClient(key),
+      topic,
+      sub,
+      depth: depthOf(body.depth),
+      emit,
+      signal: req.signal,
+    });
+    emit({ type: "result", data: note });
+    emit({ type: "done", usage, stopReason: null });
   });
 }
