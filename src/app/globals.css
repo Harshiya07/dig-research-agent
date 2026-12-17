@@ -135,27 +135,6 @@ body {
   background: var(--yellow);
 }
 
-/* ---------- marquee ---------- */
-.marquee {
-  overflow: hidden;
-  white-space: nowrap;
-  background: var(--ink);
-  color: var(--yellow);
-  border-bottom: var(--border);
-}
-.marquee-track {
-  display: inline-block;
-  padding: 8px 0;
-  animation: marquee 30s linear infinite;
-}
-@keyframes marquee {
-  from {
-    transform: translateX(0);
-  }
-  to {
-    transform: translateX(-50%);
-  }
-}
 
 /* ---------- log ---------- */
 .log-row {
@@ -336,7 +315,148 @@ body {
   background: var(--ink);
 }
 
+/* ---------- Q&A answers ---------- */
+.qa-answer a {
+  color: var(--blue);
+  text-decoration: underline;
+  font-weight: 600;
+}
+.qa-answer p + p,
+.qa-answer ul,
+.qa-answer ol {
+  margin-top: 6px;
+}
+.qa-answer ul {
+  list-style: disc;
+  padding-left: 18px;
+}
+.qa-answer ol {
+  list-style: decimal;
+  padding-left: 18px;
+}
+
+/* ---------- document preview (matches the Word export) ---------- */
+.doc-scroll {
+  background: #d9d5cb;
+  position: relative;
+}
+.doc-page {
+  background: #fff;
+  color: #000;
+  font-family: "Times New Roman", Times, serif;
+  font-size: 12pt;
+  line-height: 1.45;
+  max-width: 8.5in;
+  min-height: 11in;
+  margin: 0 auto;
+  padding: 1in;
+  border: 1px solid #b9b4a8;
+  box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.25);
+}
+@media (max-width: 700px) {
+  .doc-page {
+    padding: 28px 22px;
+    min-height: 0;
+  }
+}
+.doc-page .doc-kicker {
+  text-align: center;
+  font-weight: bold;
+  letter-spacing: 0.12em;
+  font-size: 12pt;
+}
+.doc-page .doc-title {
+  text-align: center;
+  font-size: 16pt;
+  font-weight: bold;
+  margin: 6pt 0;
+}
+.doc-page .doc-meta {
+  text-align: center;
+  border-bottom: 1px solid #000;
+  padding-bottom: 10pt;
+  margin-bottom: 18pt;
+}
+.doc-page h1,
+.doc-page h2,
+.doc-page h3,
+.doc-page h4 {
+  font-size: 16pt;
+  font-weight: bold;
+  margin: 18pt 0 8pt;
+  line-height: 1.2;
+}
+.doc-page p {
+  text-align: justify;
+  margin: 0 0 8pt;
+}
+.doc-page ol,
+.doc-page ul {
+  padding-left: 0.5in;
+  margin: 0 0 6pt;
+  text-align: justify;
+}
+.doc-page ol {
+  list-style: decimal;
+}
+.doc-page ul {
+  list-style: disc;
+}
+.doc-page li p {
+  margin: 0;
+}
+.doc-page a {
+  color: #1f3b99;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+.doc-page table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 6pt 0 10pt;
+  font-size: 11pt;
+}
+.doc-page th,
+.doc-page td {
+  border: 1px solid #000;
+  padding: 4px 6px;
+  text-align: left;
+  vertical-align: top;
+}
+.doc-page th {
+  background: #e7e6e6;
+}
+.doc-block {
+  scroll-margin: 80px;
+  transition: background-color 0.4s, box-shadow 0.4s;
+}
+.doc-block.hl {
+  background: #fff3a3;
+  box-shadow: -10px 0 0 #fff3a3, 10px 0 0 #fff3a3, -16px 0 0 var(--pink);
+}
+.doc-block.added {
+  background: #d9f7e8;
+  box-shadow: -10px 0 0 #d9f7e8, 10px 0 0 #d9f7e8, -16px 0 0 var(--green);
+}
+
 @media print {
+  .doc-scroll {
+    background: none;
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  .doc-page {
+    border: 0;
+    box-shadow: none;
+    padding: 0;
+    max-width: none;
+  }
+  .doc-block.hl,
+  .doc-block.added {
+    background: none;
+    box-shadow: none;
+  }
   .no-print {
     display: none !important;
   }

@@ -8,9 +8,11 @@ DIG is a team of AI agents that researches any question and writes a cited, fact
 
 1. **Planner agent** splits your question into 2–4 research angles and writes search queries for each.
 2. **Researcher agents** (one per angle, all running in parallel) search the web, read the pages and write evidence notes with quotes and links.
-3. **Writer agent** merges every researcher's notes into one report: TL;DR, key findings, a source comparison table, open questions and a source list.
+3. **Writer agent** merges every researcher's notes into a formal report: executive summary, introduction, key findings, a source comparison table, limitations, conclusion and references.
 4. **Fact-checker agent** checks every key finding against the evidence and grades it ✔ verified, ! weak or ✖ unsupported. The app turns the grades into a trust score.
-5. **Follow-up chat** answers questions about the report. It can decide on its own to run a new web search (function calling) when the report is not enough.
+5. **Q&A agent** answers your questions. It searches the report first and highlights the paragraphs that contain the answer. If the report does not cover it, it searches the web, answers with sources and asks whether to add the answer to the report (as a new "Additional Findings" subsection).
+
+The report is shown as a document preview and downloads as a **Word file (.docx)**: Times New Roman, 16 pt headings, 12 pt text, 1-inch margins, page numbers. The file is built in the browser with the open-source `docx` library.
 
 Everything streams live to a brutalist UI: a diagram of the agent team, an agent log, the agents' thoughts, a growing source list and the report as it is written.
 
@@ -20,8 +22,8 @@ Everything streams live to a brutalist UI: a diagram of the agent team, an agent
                          ┌─────────────── browser (orchestrator) ───────────────┐
 question ─▶ /api/plan ─▶ plan ─▶ /api/research ×N (parallel) ─▶ /api/write ─▶ /api/verify ─▶ report + trust score
                                      │                                                         │
-                                     └─ Tavily search + page text                    /api/chat (follow-ups,
-                                                                                        can call web_search)
+                                     └─ Tavily search + page text                   /api/ask (report first,
+                                                                                       then web search)
 ```
 
 - Each agent is its own API route, so every request stays short (well inside Vercel's free-plan time limit) and the researchers run in parallel.
@@ -33,11 +35,13 @@ question ─▶ /api/plan ─▶ plan ─▶ /api/research ×N (parallel) ─▶
 | Folder | What is in it |
 | --- | --- |
 | `src/lib/server/agents.ts` | The five agents and their prompts |
+| `src/lib/client/blocks.ts` | Splits the report into blocks (for highlights) and adds Q&A answers to it |
+| `src/lib/client/docx.ts` | Builds the formal Word file in the browser |
 | `src/lib/server/llm.ts` | Gemini calls (streaming, JSON, model fallback), error handling, NDJSON streaming |
 | `src/lib/server/tavily.ts` | Web search |
 | `src/app/api/*` | One API route per agent |
 | `src/app/page.tsx` | The orchestrator: runs the agents in order and updates the UI |
-| `src/components/*` | Agent graph, fact-check panel, chat, settings |
+| `src/components/*` | Agent graph, report preview, Q&A panel, fact-check panel, settings |
 
 ## Tech stack (all free)
 

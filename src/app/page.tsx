@@ -1,18 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AgentGraph, { type AgentNode } from "@/components/AgentGraph";
-import ChatPanel from "@/components/ChatPanel";
 import FactCheckPanel, { TrustBadge } from "@/components/FactCheckPanel";
-import Markdown from "@/components/Markdown";
+import QAPanel from "@/components/QAPanel";
+import ReportPreview from "@/components/ReportPreview";
 import SettingsModal from "@/components/SettingsModal";
 import { getStoredKeys, postJson, postStream, setStoredKey, type KeyName, type StoredKeys } from "@/lib/client/api";
+import { addToReport, splitBlocks } from "@/lib/client/blocks";
 import {
   DEPTH_SETTINGS,
-  type ChatMessage,
+  type AskResult,
   type Depth,
   type FactCheck,
   type Plan,
+  type QA,
   type ResearchNote,
   type Source,
   type SubQuestion,
@@ -32,7 +34,7 @@ type Saved = {
   notes: ResearchNote[];
   report: string;
   check: FactCheck | null;
-  chat: ChatMessage[];
+  qa?: QA[];
   sources: Source[];
   stats: Stats | null;
   at: number;
@@ -94,7 +96,6 @@ export default function Home() {
   const [stage, setStage] = useState("");
   const [agents, setAgents] = useState<AgentNode[]>(BASE_AGENTS);
   const [plan, setPlan] = useState<Plan | null>(null);
-  const [notes, setNotes] = useState<ResearchNote[]>([]);
   const [log, setLog] = useState<LogItem[]>([]);
   const [sources, setSources] = useState<Source[]>([]);
   const [report, setReport] = useState("");
@@ -102,7 +103,13 @@ export default function Home() {
   const [check, setCheck] = useState<FactCheck | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState("");
-  const [chat, setChat] = useState<ChatMessage[]>([]);
+  const [qa, setQa] = useState<QA[]>([]);
+  const [asking, setAsking] = useState(false);
+  const [highlight, setHighlight] = useState<string[]>([]);
+  const [addedIds, setAddedIds] = useState<string[]>([]);
+  const [scrollTo, setScrollTo] = useState<{ id: string; n: number } | null>(null);
+  const [reportAt, setReportAt] = useState(0);
+  const [downloading, setDownloading] = useState(false);
   const [stats, setStats] = useState<Stats | null>(null);
   const [error, setError] = useState("");
   const [keys, setKeys] = useState<StoredKeys>({ gemini: "", tavily: "" });
@@ -120,6 +127,7 @@ export default function Home() {
   const seenSources = useRef(new Set<string>());
   const thoughts = useRef<Record<string, string>>({});
   const savedId = useRef<string | null>(null);
+  const askAbort = useRef<AbortController | null>(null);
 
   // localStorage only exists in the browser, so it is read after hydration.
   useEffect(() => {
@@ -137,6 +145,11 @@ export default function Home() {
   useEffect(() => {
     logEnd.current?.scrollIntoView({ block: "nearest" });
   }, [log]);
+
+  // Scroll the preview to a highlighted block once it has been rendered.
+  useEffect(() => {
+    if (scrollTo) document.getElementById(`block-${scrollTo.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [scrollTo]);
 
   useEffect(() => {
     if (phase !== "running") return;
@@ -179,6 +192,11 @@ export default function Home() {
       return next;
     });
   }, []);
+
+  // Save the Q&A with the report once no question is still being answered.
+  useEffect(() => {
+    if (savedId.current && qa.every((x) => x.status !== "working")) persist({ id: savedId.current, qa });
+  }, [qa, persist]);
 
   const saveKey = (name: KeyName, value: string) => {
     setKeys((k) => ({ ...k, [name]: value }));
@@ -251,7 +269,6 @@ export default function Home() {
     setRunTopic(t);
     setAgents(BASE_AGENTS.map((a) => (a.id === "P" ? { ...a, status: "running" } : a)));
     setPlan(null);
-    setNotes([]);
     setLog([]);
     setSources([]);
     setReport("");
@@ -259,7 +276,9 @@ export default function Home() {
     setCheck(null);
     setCheckError("");
     setChecking(false);
-    setChat([]);
+    setQa([]);
+    setHighlight([]);
+    setAddedIds([]);
     setStats(null);
     setError("");
     setElapsed(0);
@@ -267,6 +286,7 @@ export default function Home() {
     thoughts.current = {};
     startedAt.current = Date.now();
     savedId.current = null;
+    setReportAt(startedAt.current);
 
     const ac = new AbortController();
     abortRef.current = ac;
@@ -298,7 +318,6 @@ export default function Home() {
         const first = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
         throw new Error(`All researchers failed. ${first?.reason?.message ?? ""}`.trim());
       }
-      setNotes(gathered);
 
       // 3. WRITER
       setStage("Writing");
@@ -327,7 +346,7 @@ export default function Home() {
       const id = String(Date.now());
       savedId.current = id;
       const sourceList = [...seenSources.current].map((url) => ({ url, title: host(url) }));
-      persist({ id, topic: t, depth, plan: planned.plan, notes: gathered, report: written, check: null, chat: [], sources: sourceList, stats: null, at: Date.now() });
+      persist({ id, topic: t, depth, plan: planned.plan, notes: gathered, report: written, check: null, qa: [], sources: sourceList, stats: null, at: Date.now() });
 
       // 4. FACT-CHECKER (a failure here does not lose the report)
       setStage("Fact-checking");
@@ -377,12 +396,15 @@ export default function Home() {
     setRunTopic(s.topic);
     setDepth(s.depth);
     setPlan(s.plan);
-    setNotes(s.notes);
     setReport(s.report);
     setCheck(s.check);
     setCheckError("");
-    setChat(s.chat ?? []);
+    setQa(s.qa ?? []);
+    setHighlight([]);
+    setAddedIds([]);
+    setReportAt(s.at);
     setSources(s.sources ?? []);
+    seenSources.current = new Set((s.sources ?? []).map((x) => x.url));
     setStats(s.stats);
     setThinking(null);
     setError("");
@@ -404,10 +426,105 @@ export default function Home() {
     });
   }
 
-  function onChat(messages: ChatMessage[]) {
-    setChat(messages);
-    const last = messages[messages.length - 1];
-    if (savedId.current && last?.role === "assistant" && last.content) persist({ id: savedId.current, chat: messages });
+  const blocks = useMemo(() => splitBlocks(report), [report]);
+
+  /** Highlight blocks in the preview and scroll to the first one. */
+  function focusBlocks(ids: string[], kind: "answer" | "added") {
+    if (!ids.length) return;
+    if (kind === "answer") {
+      setHighlight(ids);
+      setAddedIds([]);
+    } else {
+      setAddedIds(ids);
+      setHighlight([]);
+    }
+    setScrollTo((prev) => ({ id: ids[0], n: (prev?.n ?? 0) + 1 }));
+  }
+
+  function updateQa(id: string, patch: Partial<QA>) {
+    setQa((list) => list.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+  }
+
+  /** Q&A agent: report first, then the web. */
+  async function ask(question: string) {
+    if (asking || !report) return;
+    const id = String(Date.now());
+    setQa((list) => [...list, { id, question, status: "working", progress: "Searching the report" }]);
+    setAsking(true);
+    const ac = new AbortController();
+    askAbort.current = ac;
+    let result = null as AskResult | null;
+    try {
+      await postStream(
+        "/api/ask",
+        { topic: runTopic, question, blocks: blocks.map((b) => ({ id: b.id, text: b.text })) },
+        (e) => {
+          if (e.type === "status") updateQa(id, { progress: e.text });
+          else if (e.type === "search") updateQa(id, { progress: `Searching the web for “${e.query}”` });
+          else if (e.type === "result") result = e.data as AskResult;
+        },
+        ac.signal,
+      );
+      if (!result) throw new Error("No answer came back.");
+      updateQa(id, { status: "done", result, progress: undefined });
+      if (result.source === "report") focusBlocks(result.blocks, "answer");
+    } catch (err) {
+      const msg = err instanceof Error && err.name === "AbortError" ? "Stopped." : err instanceof Error ? err.message : "Failed.";
+      updateQa(id, { status: "error", error: msg });
+    } finally {
+      setAsking(false);
+      askAbort.current = null;
+    }
+  }
+
+  /** The user answered "Add this to the report?" for a web answer. */
+  function addAnswer(item: QA, yes: boolean) {
+    const r = item.result;
+    if (!yes || !r?.addition || !r.heading) {
+      updateQa(item.id, { added: "no" });
+      return;
+    }
+    const next = addToReport(report, r.heading, r.addition, r.sources ?? []);
+    const ids = splitBlocks(next.report)
+      .filter((b) => b.start >= next.from && b.start < next.to)
+      .map((b) => b.id);
+    setReport(next.report);
+    const newSources = (r.sources ?? []).filter((x) => addSource(x));
+    updateQa(item.id, { added: "yes", addedBlocks: ids });
+    focusBlocks(ids, "added");
+    if (savedId.current) persist({ id: savedId.current, report: next.report, sources: [...sources, ...newSources] });
+  }
+
+  function showAnswer(item: QA) {
+    if (item.result?.source === "report") focusBlocks(item.result.blocks, "answer");
+    else if (item.addedBlocks) focusBlocks(item.addedBlocks, "added");
+  }
+
+  function saveFile(blob: Blob, name: string) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  async function downloadDocx() {
+    setDownloading(true);
+    try {
+      const { buildDocx } = await import("@/lib/client/docx");
+      const blob = await buildDocx(report, {
+        topic: runTopic,
+        date: new Date(reportAt),
+        depth: depthName,
+        sources: sources.length,
+        trust: check?.score ?? null,
+      });
+      saveFile(blob, `${slug(runTopic)}.docx`);
+    } catch (err) {
+      setError(err instanceof Error ? `Could not build the Word file: ${err.message}` : "Could not build the Word file.");
+    } finally {
+      setDownloading(false);
+    }
   }
 
   async function copy() {
@@ -416,25 +533,20 @@ export default function Home() {
     setTimeout(() => setCopied(false), 1400);
   }
 
-  function download() {
-    const blob = new Blob([report], { type: "text/markdown" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `${slug(runTopic)}.md`;
-    a.click();
-    URL.revokeObjectURL(a.href);
-  }
-
   const running = phase === "running";
   const writing = running && stage === "Writing";
-  const marquee = "PLAN ▲ RESEARCH IN PARALLEL ▲ WRITE ▲ FACT-CHECK ▲ ASK FOLLOW-UPS ▲ SOURCES OR IT DIDN'T HAPPEN ▲ ";
+  const depthName = depth[0].toUpperCase() + depth.slice(1);
+  const docMeta = [
+    (reportAt ? new Date(reportAt) : new Date(0)).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }),
+    `${sources.length} sources`,
+    `${depthName} depth`,
+    check ? `fact-check trust score ${check.score}%` : null,
+  ]
+    .filter(Boolean)
+    .join("  |  ");
 
   return (
     <main className="min-h-screen pb-16">
-      <div className="marquee font-mono text-sm font-bold no-print" aria-hidden>
-        <div className="marquee-track">{marquee.repeat(8)}</div>
-      </div>
-
       <div className="mx-auto max-w-7xl px-4 sm:px-6">
         {/* header */}
         <header className="flex flex-wrap items-end justify-between gap-4 pt-8 pb-6 no-print">
@@ -546,15 +658,26 @@ export default function Home() {
               </div>
             )}
 
-            <section className="mt-8 grid gap-8 lg:grid-cols-[360px_1fr]">
+            <section className="mt-8 grid gap-8 lg:grid-cols-[380px_1fr]">
               {/* left column */}
               <aside className="flex min-w-0 flex-col gap-8 no-print">
+                {report && phase === "done" && (
+                  <QAPanel
+                    items={qa}
+                    busy={asking}
+                    onAsk={ask}
+                    onStop={() => askAbort.current?.abort()}
+                    onShow={showAnswer}
+                    onAdd={addAnswer}
+                  />
+                )}
+
                 <div className="box">
                   <div className="flex items-center justify-between border-b-[3px] border-black px-4 py-3" style={{ background: "var(--yellow)" }}>
                     <span className="font-display text-lg">AGENT LOG</span>
                     <span className="font-mono text-sm font-bold">{log.length}</span>
                   </div>
-                  <div className="scroll-thin max-h-[360px] overflow-y-auto">
+                  <div className="scroll-thin max-h-[300px] overflow-y-auto">
                     {log.map((l) => (
                       <div key={l.id} className="log-row" style={{ gridTemplateColumns: "40px 58px 1fr" }}>
                         <div className="log-tag" style={{ background: "var(--ink)", color: "var(--yellow)" }}>
@@ -586,7 +709,7 @@ export default function Home() {
                     <span className="font-display text-lg">SOURCES</span>
                     <span className="font-mono text-sm font-bold">{sources.length}</span>
                   </div>
-                  <ol className="scroll-thin max-h-[420px] overflow-y-auto">
+                  <ol className="scroll-thin max-h-[360px] overflow-y-auto">
                     {sources.length === 0 && <li className="p-4 font-mono text-sm opacity-70">Nothing yet.</li>}
                     {sources.map((s, i) => (
                       <li key={s.url} className="border-b-2 border-black last:border-b-0">
@@ -603,16 +726,16 @@ export default function Home() {
                 </div>
               </aside>
 
-              {/* report */}
-              <article className="box min-w-0 self-start">
+              {/* report preview */}
+              <article className="box min-w-0 self-start lg:sticky lg:top-4">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b-[3px] border-black px-5 py-3 no-print" style={{ background: "var(--pink)" }}>
-                  <span className="font-display text-lg">REPORT</span>
-                  <div className="flex gap-2">
-                    <button className="btn py-1.5 text-xs" onClick={copy} disabled={!report || writing}>
-                      {copied ? "Copied!" : "Copy MD"}
+                  <span className="font-display text-lg">REPORT PREVIEW</span>
+                  <div className="flex flex-wrap gap-2">
+                    <button className="btn btn-ink py-1.5 text-xs" onClick={downloadDocx} disabled={!report || writing || downloading}>
+                      {downloading ? "Building…" : "↓ Word (.docx)"}
                     </button>
-                    <button className="btn py-1.5 text-xs" onClick={download} disabled={!report || writing}>
-                      ↓ .md
+                    <button className="btn py-1.5 text-xs" onClick={copy} disabled={!report || writing}>
+                      {copied ? "Copied!" : "Copy text"}
                     </button>
                     <button className="btn py-1.5 text-xs" onClick={() => window.print()} disabled={!report || writing}>
                       Print / PDF
@@ -620,51 +743,54 @@ export default function Home() {
                   </div>
                 </div>
 
-                <div className="p-5 sm:p-8">
-                  {error && (
-                    <div className="mb-5 border-[3px] border-black p-4 font-mono text-sm font-bold" style={{ background: "var(--red)", color: "var(--white)" }}>
-                      ✖ {error}
-                    </div>
-                  )}
-                  {check && (
-                    <div className="mb-5">
-                      <TrustBadge check={check} />
-                    </div>
-                  )}
-                  {report ? (
-                    <div className={`report ${writing ? "blink" : ""}`}>
-                      <Markdown>{report}</Markdown>
-                    </div>
-                  ) : running ? (
-                    <div className="py-14 text-center">
-                      <div className="font-display text-4xl sm:text-6xl">{stage.toUpperCase() || "DIGGING"}…</div>
-                      {plan && (
-                        <div className="mx-auto mt-6 max-w-xl text-left">
-                          <div className="font-display text-xl">{plan.title}</div>
-                          <p className="mt-1 text-sm">{plan.approach}</p>
-                        </div>
-                      )}
-                      <div className="mt-8 grid grid-cols-3 gap-3 font-mono text-xs font-bold">
-                        <Stat label="searches" value={log.filter((l) => l.kind === "FIND").length} />
-                        <Stat label="pages read" value={log.filter((l) => l.kind === "READ").length} />
-                        <Stat label="sources" value={sources.length} />
+                {(error || check) && (
+                  <div className="flex flex-col gap-3 border-b-[3px] border-black p-4 no-print">
+                    {error && (
+                      <div className="border-[3px] border-black p-3 font-mono text-sm font-bold" style={{ background: "var(--red)", color: "var(--white)" }}>
+                        ✖ {error}
                       </div>
+                    )}
+                    {check && <TrustBadge check={check} />}
+                  </div>
+                )}
+
+                {report ? (
+                  <div className="doc-scroll scroll-thin max-h-[78vh] overflow-y-auto p-3 sm:p-6">
+                    <ReportPreview
+                      markdown={report}
+                      topic={runTopic}
+                      meta={docMeta}
+                      highlight={highlight}
+                      added={addedIds}
+                      writing={writing}
+                    />
+                  </div>
+                ) : running ? (
+                  <div className="px-5 py-14 text-center">
+                    <div className="font-display text-4xl sm:text-6xl">{stage.toUpperCase() || "DIGGING"}…</div>
+                    {plan && (
+                      <div className="mx-auto mt-6 max-w-xl text-left">
+                        <div className="font-display text-xl">{plan.title}</div>
+                        <p className="mt-1 text-sm">{plan.approach}</p>
+                      </div>
+                    )}
+                    <div className="mt-8 grid grid-cols-3 gap-3 font-mono text-xs font-bold">
+                      <Stat label="searches" value={log.filter((l) => l.kind === "FIND").length} />
+                      <Stat label="pages read" value={log.filter((l) => l.kind === "READ").length} />
+                      <Stat label="sources" value={sources.length} />
                     </div>
-                  ) : (
-                    !error && <p className="font-mono text-sm">No report.</p>
-                  )}
-                </div>
-
-                {report && !writing && (checking || check || checkError) && (
-                  <FactCheckPanel check={check} running={checking} error={checkError} />
+                  </div>
+                ) : (
+                  !error && <p className="p-5 font-mono text-sm">No report.</p>
                 )}
+              </article>
+            </section>
 
-                {report && phase === "done" && (
-                  <ChatPanel topic={runTopic} report={report} notes={notes} messages={chat} onMessages={onChat} />
-                )}
-
+            {report && !writing && (checking || check || checkError || stats) && (
+              <section className="box mt-8 no-print">
+                {(checking || check || checkError) && <FactCheckPanel check={check} running={checking} error={checkError} />}
                 {stats && (
-                  <div className="grid grid-cols-2 border-t-[3px] border-black font-mono text-xs font-bold sm:grid-cols-6 no-print">
+                  <div className="grid grid-cols-2 border-t-[3px] border-black font-mono text-xs font-bold sm:grid-cols-6">
                     <Cell label="time" value={`${(stats.elapsedMs / 1000).toFixed(0)}s`} />
                     <Cell label="agents" value={stats.agents} />
                     <Cell label="searches" value={stats.searches} />
@@ -673,8 +799,8 @@ export default function Home() {
                     <Cell label="cost" value="$0.00" />
                   </div>
                 )}
-              </article>
-            </section>
+              </section>
+            )}
           </>
         )}
 
@@ -683,8 +809,8 @@ export default function Home() {
             {[
               ["01", "PLAN", "A planner agent splits your question into research angles.", "var(--yellow)"],
               ["02", "RESEARCH", "One researcher agent per angle searches and reads the web, all in parallel.", "var(--pink)"],
-              ["03", "WRITE", "A writer agent merges the notes into one cited report.", "var(--blue)"],
-              ["04", "VERIFY", "A fact-checker grades every finding. Then ask follow-up questions.", "var(--green)"],
+              ["03", "WRITE", "A writer agent drafts a formal, cited report you can download as Word.", "var(--blue)"],
+              ["04", "VERIFY + ASK", "A fact-checker grades every finding. Ask questions: report first, then the web.", "var(--green)"],
             ].map(([n, t, d, c]) => (
               <div key={n} className="box p-5" style={{ background: c, color: c === "var(--blue)" ? "var(--white)" : "var(--ink)" }}>
                 <div className="font-mono text-sm font-bold">{n}</div>

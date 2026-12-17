@@ -1,4 +1,4 @@
-import { DEPTH_SETTINGS, type ChatMessage, type Depth, type Plan, type ResearchNote } from "@/lib/types";
+import { DEPTH_SETTINGS, type BlockRef, type Depth, type Plan, type ResearchNote } from "@/lib/types";
 
 export function str(v: unknown, max: number): string | null {
   return typeof v === "string" && v.trim().length > 0 && v.length <= max ? v.trim() : null;
@@ -49,15 +49,16 @@ export function planOf(v: unknown): Plan | null {
   return subquestions.length ? { title, approach, subquestions } : null;
 }
 
-export function historyOf(v: unknown): ChatMessage[] | null {
-  if (!Array.isArray(v) || v.length === 0 || v.length > 30) return null;
-  const out: ChatMessage[] = [];
-  for (const m of v) {
-    const content = str(m?.content, 8000);
-    if ((m?.role !== "user" && m?.role !== "assistant") || !content) return null;
-    out.push({ role: m.role, content });
+export function blocksOf(v: unknown): BlockRef[] | null {
+  if (!Array.isArray(v) || v.length === 0 || v.length > 400) return null;
+  const out: BlockRef[] = [];
+  for (const b of v) {
+    const id = str(b?.id, 10);
+    const text = typeof b?.text === "string" ? b.text.slice(0, 6000) : "";
+    if (!id) return null;
+    if (text.trim()) out.push({ id, text });
   }
-  return out[0].role === "user" && out[out.length - 1].role === "user" ? out : null;
+  return out.length ? out : null;
 }
 
 export function bad(message: string): Response {

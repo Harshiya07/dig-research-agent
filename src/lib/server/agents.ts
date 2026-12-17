@@ -1,8 +1,8 @@
-import type { Content } from "@google/genai";
 import { z } from "zod";
 import {
   DEPTH_SETTINGS,
-  type ChatMessage,
+  type AskResult,
+  type BlockRef,
   type ClaimCheck,
   type Depth,
   type FactCheck,
@@ -174,20 +174,25 @@ export async function runWriter(opts: {
     signal,
     streamText: true,
     system: `You are the writing agent of a research team. Today is ${today()}.
-You receive research notes gathered by other agents. Write the final report using ONLY facts from those notes, and cite them with the Markdown links the notes contain. Do not add facts or URLs that are not in the notes.
+You receive research notes gathered by other agents. Write a FORMAL research report using ONLY facts from those notes, and cite them with the Markdown links the notes contain. Do not add facts or URLs that are not in the notes.
 
-Never use LaTeX or $ math notation; write formulas and units as plain text (for example Li2S, CO2, 300 Wh/kg).
+Style: formal, objective, third person, as in a professional or academic report. No first person, no slang, no emojis, no exclamation marks. Write full paragraphs of 3-5 sentences. Never use LaTeX or $ math notation; write formulas and units as plain text (for example Li2S, CO2, 300 Wh/kg).
 
-Output the report only, in GitHub-flavored Markdown:
+Output the report only, in GitHub-flavored Markdown, with exactly these sections:
 # ${plan.title}
-**TL;DR**: two or three sentences that answer the question directly.
-## Key findings
-A numbered list of 5-8 findings. Each finding is one or two sentences with specific facts and at least one inline source link.
-## Source comparison
-A table with columns: Source | Type | Main claim | Credibility. Then one short paragraph on where sources agree and conflict.
-## Open questions
-Bullets on what is uncertain, contested or missing from the evidence.
-## Sources
+## Executive Summary
+One or two paragraphs that answer the question directly and state the overall conclusion.
+## 1. Introduction
+One paragraph on the question, why it matters and how the research was carried out (web sources gathered by parallel research agents).
+## 2. Key Findings
+A numbered list of 5-8 findings. Each finding is two or three sentences with specific facts and at least one inline source link.
+## 3. Source Comparison
+A table with columns: Source | Type | Main claim | Credibility. Then one paragraph on where the sources agree and where they conflict.
+## 4. Limitations and Open Questions
+A paragraph, then bullets, on what is uncertain, contested or missing from the evidence.
+## 5. Conclusion
+One or two paragraphs with the final assessment.
+## References
 A numbered list of every source cited, as [Title](url).`,
     contents: [
       {
@@ -208,7 +213,7 @@ const FactCheckSchema = z.object({
   summary: z.string().describe("Two sentences on the overall reliability of the report"),
   claims: z.array(
     z.object({
-      finding: z.number().int().describe("The number of the finding in the Key findings list"),
+      finding: z.number().int().describe("The number of the finding in the Key Findings list"),
       claim: z.string().describe("The core factual claim, shortened to under 25 words"),
       verdict: z.enum(["verified", "weak", "unsupported"]),
       confidence: z.number().int().describe("0-100: how confident you are in the verdict"),
@@ -235,7 +240,7 @@ export async function runFactChecker(opts: {
     schema: jsonSchema(FactCheckSchema),
     parse: (d) => FactCheckSchema.parse(d),
     system: `You are a strict fact-checking agent. You get a research report and the evidence (research notes with quotes and source links) it was written from.
-For EVERY item in the report's "Key findings" list, check whether the evidence supports it:
+For EVERY item in the report's "Key Findings" numbered list, check whether the evidence supports it:
 - verified: the evidence clearly states it, with a matching quote or number.
 - weak: partly supported, overstated, vague, from a single low-quality source, or numbers do not quite match.
 - unsupported: the evidence does not contain it, or contradicts it.
@@ -255,101 +260,105 @@ Judge only against the evidence provided. Be skeptical; do not give credit for p
 }
 
 /* ------------------------------------------------------------------ */
-/* 5. CHAT: answers follow-up questions. It can decide to call a        */
-/*    web_search tool (function calling) when the report is not enough. */
+/* 5. Q&A: answers a question from the report first. If the report does */
+/*    not cover it, searches the web and drafts a formal subsection the */
+/*    user can choose to add to the report.                              */
 /* ------------------------------------------------------------------ */
 
-const MAX_TOOL_ROUNDS = 2;
+const ReportAnswerSchema = z.object({
+  found: z.boolean().describe("true only if the report itself contains the answer"),
+  answer: z.string().describe("If found: the answer, based only on the report. Otherwise an empty string."),
+  block_ids: z.array(z.string()).describe("If found: ids of the 1-3 blocks that contain the answer, most relevant first"),
+  search_query: z.string().describe("If not found: a short, specific web search query for the question"),
+});
 
-export async function runChat(opts: {
+const WebAnswerSchema = z.object({
+  answer: z.string().describe("A concise answer (under 180 words) with inline Markdown source links"),
+  heading: z.string().describe("A short formal subsection title for this information, under 10 words"),
+  addition: z
+    .string()
+    .describe("One or two formal paragraphs for the report that present this information, with inline [Title](url) citations"),
+});
+
+export async function runAsk(opts: {
   geminiKey: string;
   tavilyKey?: string;
   topic: string;
-  report: string;
-  notes: ResearchNote[];
-  history: ChatMessage[];
+  question: string;
+  blocks: BlockRef[];
   emit: Emit;
   signal?: AbortSignal;
-}): Promise<{ usage: Usage }> {
+}): Promise<{ result: AskResult; usage: Usage }> {
   const { emit, signal } = opts;
   const usage = emptyUsage();
-  const contents: Content[] = opts.history.map((m) => ({
-    role: m.role === "assistant" ? "model" : "user",
-    parts: [{ text: m.content }],
-  }));
-  const canSearch = Boolean(opts.tavilyKey);
+  const ids = new Set(opts.blocks.map((b) => b.id));
 
-  const system = `You are the follow-up assistant for a research report. Today is ${today()}.
-Answer the user's questions about the report below. Base answers on the report and its evidence first, and cite sources as Markdown links.
-${canSearch ? "If the question needs information the evidence lacks (for example newer data), call the web_search tool, then say the answer comes from a new search and cite those pages." : ""}
-Be concise: short paragraphs or bullets, under 250 words unless asked for more. Never use LaTeX or $ math notation; write formulas as plain text (for example Li2S).
+  // Step 1: look in the report.
+  emit({ type: "status", text: "Searching the report" });
+  const fromReport = await jsonGemini({
+    apiKey: opts.geminiKey,
+    usage,
+    signal,
+    thinking: ThinkingLevel.LOW,
+    schema: jsonSchema(ReportAnswerSchema),
+    parse: (d) => ReportAnswerSchema.parse(d),
+    system: `You answer questions about a research report. The report is given as numbered blocks like [B12].
+Decide whether the report itself answers the question. Set found to true only if the blocks contain the needed facts; do not use outside knowledge.
+If found: answer in 2-5 clear sentences using only the report, and list the ids of the 1-3 blocks that contain the answer.
+If not found (or only partly): set found to false and write a web search query that would find the answer.
+Never use LaTeX or $ math notation.`,
+    prompt: `Report topic: ${opts.topic}\n\n<report>\n${opts.blocks.map((b) => `[${b.id}] ${b.text}`).join("\n")}\n</report>\n\nQuestion: ${opts.question}`,
+  });
 
-Original question: ${opts.topic}
-
-<report>
-${opts.report}
-</report>
-
-<evidence>
-${formatNotes(opts.notes)}
-</evidence>`;
-
-  for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-    const allowTools = canSearch && round < MAX_TOOL_ROUNDS;
-    const { parts } = await streamGemini({
-      apiKey: opts.geminiKey,
-      usage,
-      emit,
-      signal,
-      tier: "fast",
-      thinking: ThinkingLevel.LOW,
-      streamText: true,
-      system,
-      contents,
-      config: allowTools
-        ? {
-            tools: [
-              {
-                functionDeclarations: [
-                  {
-                    name: "web_search",
-                    description: "Search the web for up-to-date information. Returns pages with their text.",
-                    parametersJsonSchema: {
-                      type: "object",
-                      properties: { query: { type: "string", description: "A short, specific search query" } },
-                      required: ["query"],
-                    },
-                  },
-                ],
-              },
-            ],
-          }
-        : undefined,
-    });
-
-    const calls = parts.filter((p) => p.functionCall);
-    if (!calls.length) break;
-
-    // The model asked to search: run it, then give it the results and continue.
-    contents.push({ role: "model", parts });
-    const responses = [];
-    for (const p of calls) {
-      const query = String((p.functionCall!.args as { query?: unknown })?.query ?? "").slice(0, 300);
-      emit({ type: "search", query });
-      usage.searches++;
-      const hits = query
-        ? await webSearch({ apiKey: opts.tavilyKey!, query, maxResults: 4, signal })
-        : [];
-      hits.forEach((h) => emit({ type: "source", title: h.title, url: h.url }));
-      responses.push({
-        functionResponse: {
-          id: p.functionCall!.id,
-          name: "web_search",
-          response: { results: hits.map((h) => ({ title: h.title, url: h.url, text: h.content.slice(0, 2000) })) },
-        },
-      });
-    }
-    contents.push({ role: "user", parts: responses });
+  const blockIds = fromReport.block_ids.filter((id) => ids.has(id)).slice(0, 3);
+  if (fromReport.found && fromReport.answer.trim() && blockIds.length) {
+    return { result: { source: "report", answer: fromReport.answer.trim(), blocks: blockIds }, usage };
   }
-  return { usage };
+
+  if (!opts.tavilyKey) {
+    return {
+      result: { source: "none", answer: "The report does not cover this, and web search is not set up (add a Tavily key in Settings).", blocks: [] },
+      usage,
+    };
+  }
+
+  // Step 2: not in the report, so search the web.
+  const query = (fromReport.search_query || opts.question).slice(0, 300);
+  emit({ type: "status", text: "Not in the report, searching the web" });
+  emit({ type: "search", query });
+  usage.searches++;
+  const hits = await webSearch({ apiKey: opts.tavilyKey, query, maxResults: 5, signal });
+  hits.forEach((h) => emit({ type: "source", title: h.title, url: h.url }));
+  if (!hits.length) {
+    return { result: { source: "none", answer: "The report does not cover this, and the web search found nothing useful.", blocks: [] }, usage };
+  }
+
+  emit({ type: "status", text: "Reading the search results" });
+  const web = await jsonGemini({
+    apiKey: opts.geminiKey,
+    usage,
+    signal,
+    thinking: ThinkingLevel.LOW,
+    schema: jsonSchema(WebAnswerSchema),
+    parse: (d) => WebAnswerSchema.parse(d),
+    system: `You answer a question that a research report did not cover, using ONLY the web search results provided. Today is ${today()}.
+Cite sources as Markdown links [Title](url) using only URLs from the results. If the results do not answer the question, say so plainly.
+The "addition" is written in a formal, objective, third-person report style, in full paragraphs. Never use LaTeX or $ math notation.`,
+    prompt: `Report topic: ${opts.topic}\nQuestion: ${opts.question}\n\n<results>\n${hits
+      .map((h) => `<page title="${h.title.replace(/"/g, "'")}" url="${h.url}">\n${h.content.slice(0, 2500)}\n</page>`)
+      .join("\n")}\n</results>`,
+  });
+
+  const cited = hits.filter((h) => web.answer.includes(h.url) || web.addition.includes(h.url));
+  return {
+    result: {
+      source: "web",
+      answer: web.answer.trim(),
+      blocks: [],
+      heading: web.heading.trim(),
+      addition: web.addition.trim(),
+      sources: (cited.length ? cited : hits).map((h) => ({ title: h.title, url: h.url })),
+    },
+    usage,
+  };
 }

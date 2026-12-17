@@ -43,7 +43,38 @@ export type FactCheck = {
 
 export type Usage = { input: number; output: number; searches: number; fetches: number };
 
-export type ChatMessage = { role: "user" | "assistant"; content: string };
+/** A report block sent to the Q&A agent (see lib/client/blocks.ts). */
+export type BlockRef = { id: string; text: string };
+
+/**
+ * The Q&A agent's answer.
+ *  - report: found in the report; `blocks` are the ids to highlight.
+ *  - web: not in the report, answered from a new web search; `heading` and
+ *    `addition` are a formal subsection the user can add to the report.
+ *  - none: not in the report and web search is not available.
+ */
+export type AskResult = {
+  source: "report" | "web" | "none";
+  answer: string;
+  blocks: string[];
+  heading?: string;
+  addition?: string;
+  sources?: Source[];
+};
+
+/** One question and answer in the Q&A panel. */
+export type QA = {
+  id: string;
+  question: string;
+  status: "working" | "done" | "error";
+  progress?: string;
+  result?: AskResult;
+  error?: string;
+  /** For web answers: whether the user added it to the report. */
+  added?: "yes" | "no";
+  /** Block ids of the text added to the report, to show it again. */
+  addedBlocks?: string[];
+};
 
 /** Events streamed (as newline-delimited JSON) from the streaming API routes. */
 export type StreamEvent =
