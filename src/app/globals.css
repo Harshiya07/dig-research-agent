@@ -426,6 +426,19 @@ body {
 .doc-page th {
   background: #e7e6e6;
 }
+.doc-diagram {
+  margin: 10pt 0 12pt;
+  text-align: center;
+}
+.doc-diagram svg {
+  max-width: 100%;
+  height: auto;
+}
+.doc-diagram-wait {
+  text-align: center;
+  font-style: italic;
+  color: #555;
+}
 .doc-block {
   scroll-margin: 80px;
   transition: background-color 0.4s, box-shadow 0.4s;

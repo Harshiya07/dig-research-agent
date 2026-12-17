@@ -6,9 +6,9 @@ export const DEPTH_SETTINGS: Record<
   Depth,
   { questions: number; queries: number; results: number; label: string; hint: string }
 > = {
-  quick: { questions: 2, queries: 1, results: 4, label: "QUICK", hint: "2 researchers · 2 searches" },
-  standard: { questions: 3, queries: 2, results: 4, label: "STANDARD", hint: "3 researchers · 6 searches" },
-  deep: { questions: 4, queries: 2, results: 5, label: "DEEP", hint: "4 researchers · 8 searches" },
+  quick: { questions: 3, queries: 1, results: 4, label: "QUICK", hint: "3 researchers · 3 searches" },
+  standard: { questions: 4, queries: 2, results: 4, label: "STANDARD", hint: "4 researchers · 8 searches" },
+  deep: { questions: 5, queries: 2, results: 5, label: "DEEP", hint: "5 researchers · 10 searches" },
 };
 
 export type Source = { title: string; url: string };

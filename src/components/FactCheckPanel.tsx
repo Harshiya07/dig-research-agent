@@ -23,7 +23,7 @@ export function TrustBadge({ check }: { check: FactCheck }) {
   );
 }
 
-/** Shows the fact-checker's verdict for every key finding. */
+/** Shows the fact-checker's verdict for each key claim. */
 export default function FactCheckPanel({
   check,
   running,
@@ -44,12 +44,12 @@ export default function FactCheckPanel({
     <section className="border-t-[3px] border-black">
       <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3" style={{ background: "var(--ink)", color: "var(--white)" }}>
         <span className="font-display text-lg">FACT CHECK</span>
-        <span className="font-mono text-xs font-bold uppercase">every key finding vs. the evidence</span>
+        <span className="font-mono text-xs font-bold uppercase">key claims vs. the evidence</span>
       </div>
 
       <div className="p-5 sm:p-6">
         {running && (
-          <p className="blink font-mono text-sm font-bold">Fact-checker agent is checking each finding against the sources</p>
+          <p className="blink font-mono text-sm font-bold">Fact-checker agent is checking the key claims against the sources</p>
         )}
         {error && !running && (
           <p className="border-[3px] border-black p-3 font-mono text-sm font-bold" style={{ background: "var(--red)", color: "var(--white)" }}>
@@ -81,7 +81,7 @@ export default function FactCheckPanel({
                 return (
                   <li key={i} className="grid border-[3px] border-black sm:grid-cols-[130px_1fr]">
                     <div className="flex flex-row items-center gap-2 border-b-[3px] border-black p-3 font-mono text-xs font-extrabold sm:flex-col sm:items-start sm:border-r-[3px] sm:border-b-0" style={{ background: s.bg }}>
-                      <span>FINDING {c.finding}</span>
+                      <span>CLAIM {c.finding}</span>
                       <span>
                         {s.icon} {s.text}
                       </span>

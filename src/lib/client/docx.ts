@@ -1,6 +1,7 @@
 import type { PhrasingContent, RootContent, Table as MdTable } from "mdast";
 import { toString } from "mdast-util-to-string";
 import { parseMarkdown } from "./blocks";
+import { diagramPng, parseDiagram } from "./diagram";
 
 /**
  * Builds a formal Word (.docx) report from the report Markdown, in the browser.
@@ -57,6 +58,14 @@ export async function buildDocx(markdown: string, meta: DocxMeta): Promise<Blob>
       }
     }
     return out;
+  }
+
+  // Diagrams are drawn to PNG first, because drawing is async and block() is not.
+  const tree = parseMarkdown(markdown);
+  const diagrams = new Map<RootContent, Awaited<ReturnType<typeof diagramPng>>>();
+  for (const node of tree.children) {
+    const spec = node.type === "code" && node.lang === "diagram" ? parseDiagram(node.value) : null;
+    if (spec) diagrams.set(node, await diagramPng(spec));
   }
 
   let listCount = 0;
@@ -131,6 +140,27 @@ export async function buildDocx(markdown: string, meta: DocxMeta): Promise<Blob>
         return;
       case "thematicBreak":
         return;
+      case "code": {
+        const png = diagrams.get(node);
+        if (png) {
+          // Scale to the text width (6.5 in = 624 px at 96 dpi).
+          const width = Math.min(600, png.width);
+          children.push(
+            new d.Paragraph({
+              alignment: d.AlignmentType.CENTER,
+              keepNext: true,
+              children: [new d.ImageRun({ type: "png", data: png.data, transformation: { width, height: Math.round((png.height * width) / png.width) } })],
+            }),
+            new d.Paragraph({
+              alignment: d.AlignmentType.CENTER,
+              children: [new d.TextRun({ text: "Figure 1. Block diagram", italics: true, size: half(11) })],
+            }),
+          );
+        } else if (node.lang !== "diagram" && node.value.trim()) {
+          children.push(new d.Paragraph({ children: [new d.TextRun(node.value)] }));
+        }
+        return;
+      }
       default: {
         const text = toString(node);
         if (text.trim()) children.push(new d.Paragraph({ children: [new d.TextRun(text)] }));
@@ -138,7 +168,6 @@ export async function buildDocx(markdown: string, meta: DocxMeta): Promise<Blob>
     }
   }
 
-  const tree = parseMarkdown(markdown);
   const titleNode = tree.children.find((n) => n.type === "heading" && n.depth === 1);
   const title = titleNode ? toString(titleNode) : meta.topic;
 

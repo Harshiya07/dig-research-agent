@@ -3,6 +3,7 @@
 import { memo, useMemo } from "react";
 import Markdown from "@/components/Markdown";
 import { splitBlocks } from "@/lib/client/blocks";
+import { diagramSvg, parseDiagram } from "@/lib/client/diagram";
 
 type Props = {
   markdown: string;
@@ -45,12 +46,19 @@ function ReportPreview({ markdown, topic, meta, highlight, added, writing }: Pro
             data-block={b.id}
             className={`doc-block ${hl.has(b.id) ? "hl" : ""} ${add.has(b.id) ? "added" : ""}`}
           >
-            <Markdown>{b.md}</Markdown>
+            {b.kind === "diagram" ? <Diagram code={b.code ?? ""} /> : <Markdown>{b.md}</Markdown>}
           </div>
         ))}
       {writing && <span className="blink font-mono">▍</span>}
     </div>
   );
+}
+
+function Diagram({ code }: { code: string }) {
+  const spec = parseDiagram(code);
+  if (!spec) return <p className="doc-diagram-wait">[Drawing the block diagram…]</p>;
+  // The SVG is built by our own code with every label escaped.
+  return <div className="doc-diagram" dangerouslySetInnerHTML={{ __html: diagramSvg(spec).svg }} />;
 }
 
 export default memo(ReportPreview);

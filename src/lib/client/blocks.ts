@@ -17,7 +17,9 @@ export type Block = {
   text: string;
   /** Where the block starts in the full report (character offset). */
   start: number;
-  kind: "heading" | "paragraph" | "item" | "table" | "other";
+  kind: "heading" | "paragraph" | "item" | "table" | "diagram" | "other";
+  /** For diagram blocks: the JSON spec inside the code block. */
+  code?: string;
 };
 
 const parser = unified().use(remarkParse).use(remarkGfm);
@@ -52,6 +54,14 @@ export function splitBlocks(md: string): Block[] {
     } else if (node.type === "heading") push(node, "heading");
     else if (node.type === "paragraph") push(node, "paragraph");
     else if (node.type === "table") push(node, "table");
+    else if (node.type === "code" && node.lang === "diagram") {
+      push(node, "diagram");
+      const last = blocks[blocks.length - 1];
+      if (last?.kind === "diagram") {
+        last.code = node.value;
+        last.text = "[Block diagram] " + node.value;
+      }
+    }
     else push(node, "other");
   }
   return blocks;

@@ -14,6 +14,7 @@ import {
 } from "@/lib/types";
 import { emptyUsage, jsonGemini, streamGemini, ThinkingLevel, UserFacingError, type Emit } from "./llm";
 import { webSearch, type SearchHit } from "./tavily";
+import { wikiLookup } from "./wikipedia";
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);
@@ -66,8 +67,15 @@ export async function runPlanner(opts: {
     schema: jsonSchema(PlanSchema),
     parse: (d) => PlanSchema.parse(d),
     system: `You are the planning agent of a research team. Today is ${today()}.
-Break the user's question into exactly ${cfg.questions} distinct sub-questions that separate researchers will investigate in parallel.
-Cover different angles (for example: core facts and data, recent developments, expert or critical views, practical implications). Avoid overlap.
+The user gives a topic (or question) for an in-depth report that explains EVERYTHING important about it, not just a comparison of sources.
+Break it into exactly ${cfg.questions} distinct sub-questions that separate researchers will investigate in parallel, so that together they cover the whole topic.
+Pick the angles in this order of priority, merging neighbours when there are fewer researchers:
+1. Background and explanation: what it is, definitions, history, how it works, key concepts.
+2. Statistics and data: numbers, trends, market size, prevalence, measurements, with years.
+3. Challenges: problems, causes, risks, criticisms.
+4. Solutions: ways to address the challenges, best practices, recommendations, policies.
+5. Current developments and future outlook.
+Avoid overlap.
 For each sub-question write exactly ${cfg.queries} web search ${cfg.queries === 1 ? "query" : "queries"}: short (3-8 words), specific, like what an expert would type into a search engine. Add the year when recency matters.`,
     prompt: opts.topic,
   });
@@ -113,6 +121,12 @@ export async function runResearcher(opts: {
     emit({ type: "search", query });
     usage.searches++;
     const results = await webSearch({ apiKey: opts.tavilyKey, query, maxResults: cfg.results, signal });
+    // The first query also gets a Wikipedia article, for solid background.
+    if (query === sub.queries[0]) {
+      emit({ type: "search", query: `Wikipedia: ${query}` });
+      const wiki = await wikiLookup(query, signal);
+      if (wiki) results.unshift(wiki);
+    }
     for (const r of results) {
       if (seen.has(r.url)) continue;
       seen.add(r.url);
@@ -133,13 +147,14 @@ export async function runResearcher(opts: {
     tier: "fast",
     thinking: ThinkingLevel.LOW,
     system: `You are a research agent on a team. Today is ${today()}.
-The team is answering: "${topic}"
-Your assignment is ONE sub-question. You are given web pages found by search. Read them and extract the evidence that answers your sub-question.
+The team is writing an in-depth report on: "${topic}"
+Your assignment is ONE part of it. You are given web pages (and possibly a Wikipedia article) found by search. Read them carefully and extract everything useful for your part: explanations, definitions, how things work, causes, examples, and especially statistics.
 
 Output research notes only (no preamble), in this format:
-- One bullet per fact: the fact with specific numbers, dates and names, then a short supporting quote copied from the page in quotation marks, then the source as a Markdown link [Page title or publisher](url).
-- 5-10 bullets, most important first. Then a final line starting "Caveats:" noting conflicts, gaps, outdated or weak evidence.
-Only state facts that appear in the pages. Use only URLs from the pages. If the pages do not answer the sub-question, say so.`,
+- One bullet per point: the point with specific numbers, dates and names, then a short supporting quote copied from the page in quotation marks, then the source as a Markdown link [Page title or publisher](url).
+- Mark every statistic bullet with "STAT:" at the start, and include the year and the unit.
+- 8-15 bullets, most important first. Then a final line starting "Caveats:" noting conflicts, gaps, outdated or weak evidence.
+Only state facts that appear in the pages. Use only URLs from the pages. If the pages do not cover your part, say so.`,
     contents: [
       {
         role: "user",
@@ -174,24 +189,33 @@ export async function runWriter(opts: {
     signal,
     streamText: true,
     system: `You are the writing agent of a research team. Today is ${today()}.
-You receive research notes gathered by other agents. Write a FORMAL research report using ONLY facts from those notes, and cite them with the Markdown links the notes contain. Do not add facts or URLs that are not in the notes.
+You receive research notes gathered by other agents. Write a long, IN-DEPTH, FORMAL report that teaches the reader everything important about the topic: what it is, how it works, the numbers, the problems and how to solve them. It is an explanatory report, not a comparison of sources.
+Use ONLY facts from the notes, and cite them inline with the Markdown links the notes contain. Do not add facts, numbers or URLs that are not in the notes. You may explain and connect the facts in your own words.
 
-Style: formal, objective, third person, as in a professional or academic report. No first person, no slang, no emojis, no exclamation marks. Write full paragraphs of 3-5 sentences. Never use LaTeX or $ math notation; write formulas and units as plain text (for example Li2S, CO2, 300 Wh/kg).
+Style: formal, objective, third person, like a professional or academic report. No first person, no slang, no emojis. Write full paragraphs of 4-6 sentences. Never use LaTeX or $ math notation; write formulas and units as plain text (for example CO2, 300 Wh/kg).
 
-Output the report only, in GitHub-flavored Markdown, with exactly these sections:
+Output the report only, in GitHub-flavored Markdown, with exactly these sections in this order:
 # ${plan.title}
-## Executive Summary
-One or two paragraphs that answer the question directly and state the overall conclusion.
+## Abstract
+One paragraph (120-180 words) summarising the topic, the main facts and the conclusion.
 ## 1. Introduction
-One paragraph on the question, why it matters and how the research was carried out (web sources gathered by parallel research agents).
-## 2. Key Findings
-A numbered list of 5-8 findings. Each finding is two or three sentences with specific facts and at least one inline source link.
-## 3. Source Comparison
-A table with columns: Source | Type | Main claim | Credibility. Then one paragraph on where the sources agree and where they conflict.
-## 4. Limitations and Open Questions
-A paragraph, then bullets, on what is uncertain, contested or missing from the evidence.
-## 5. Conclusion
-One or two paragraphs with the final assessment.
+Two paragraphs: what the topic is, why it matters now, and what this report covers.
+## 2. Background and Detailed Explanation
+The longest section. Use 3-5 subsections (### headings) that explain the topic in depth: definitions, history, how it works, key concepts, types or components, examples. Several paragraphs in total.
+## 3. Statistics and Key Data
+One introductory paragraph, then a table with columns: Indicator | Value | Year | Source (one row per statistic from the notes marked STAT:, at least 4 rows if the notes have them), then a paragraph interpreting the numbers.
+## 4. Current Developments
+One or two paragraphs on recent events, trends and the current state.
+## 5. Challenges and Issues
+A short paragraph, then a bulleted list where each bullet starts with a **bold challenge name** followed by one or two explanatory sentences.
+## 6. Solutions and Recommendations
+A short paragraph, then a numbered list of practical ways to address the challenges, each starting with a **bold name** followed by one or two sentences on how it helps.
+## 7. Block Diagram
+One sentence introducing the diagram, then a fenced code block with the language "diagram" containing ONLY this JSON (no comments):
+{"title": "short diagram title", "layers": [["box", "box"], ["box"], ["box", "box", "box"]]}
+The layers flow from top to bottom (each layer leads to the next), for example causes -> core process -> effects -> solutions, or inputs -> components -> outputs. Use 3-5 layers, 1-4 boxes per layer, and 2-6 words per box. Then one paragraph explaining the diagram.
+## 8. Conclusion
+Two paragraphs: the overall assessment and the outlook.
 ## References
 A numbered list of every source cited, as [Title](url).`,
     contents: [
@@ -213,7 +237,7 @@ const FactCheckSchema = z.object({
   summary: z.string().describe("Two sentences on the overall reliability of the report"),
   claims: z.array(
     z.object({
-      finding: z.number().int().describe("The number of the finding in the Key Findings list"),
+      finding: z.number().int().describe("Sequential number of the claim: 1, 2, 3..."),
       claim: z.string().describe("The core factual claim, shortened to under 25 words"),
       verdict: z.enum(["verified", "weak", "unsupported"]),
       confidence: z.number().int().describe("0-100: how confident you are in the verdict"),
@@ -240,7 +264,7 @@ export async function runFactChecker(opts: {
     schema: jsonSchema(FactCheckSchema),
     parse: (d) => FactCheckSchema.parse(d),
     system: `You are a strict fact-checking agent. You get a research report and the evidence (research notes with quotes and source links) it was written from.
-For EVERY item in the report's "Key Findings" numbered list, check whether the evidence supports it:
+Pick the 6-10 most important factual claims in the report (prefer statistics, dates and specific facts, spread across its sections) and check whether the evidence supports each one:
 - verified: the evidence clearly states it, with a matching quote or number.
 - weak: partly supported, overstated, vague, from a single low-quality source, or numbers do not quite match.
 - unsupported: the evidence does not contain it, or contradicts it.

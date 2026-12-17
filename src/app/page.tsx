@@ -43,27 +43,16 @@ type Saved = {
 const HISTORY_STORE = "dig.history.v2";
 
 const EXAMPLES = [
-  "Is nuclear power cheaper than solar + storage in 2026?",
-  "What does the latest research say about intermittent fasting?",
-  "Compare the top open-source vector databases",
-  "How are countries regulating AI agents right now?",
+  "Plastic pollution in the oceans",
+  "Groundwater depletion in India",
+  "Cybersecurity threats to small businesses",
+  "Artificial intelligence in healthcare",
 ];
-
-const TAG_COLORS: Record<LogKind, string> = {
-  SYS: "var(--white)",
-  PLAN: "var(--pink)",
-  FIND: "var(--yellow)",
-  READ: "var(--blue)",
-  WRITE: "var(--pink)",
-  CHECK: "var(--white)",
-  ERR: "var(--red)",
-  DONE: "var(--green)",
-};
 
 const BASE_AGENTS: AgentNode[] = [
   { id: "P", role: "planner", label: "PLANNER", detail: "Splits the question into research angles", status: "waiting", searches: 0, fetches: 0, sources: 0 },
   { id: "W", role: "writer", label: "WRITER", detail: "Merges all notes into one cited report", status: "waiting", searches: 0, fetches: 0, sources: 0 },
-  { id: "C", role: "checker", label: "FACT-CHECKER", detail: "Checks every finding against the evidence", status: "waiting", searches: 0, fetches: 0, sources: 0 },
+  { id: "C", role: "checker", label: "FACT-CHECKER", detail: "Checks the key claims against the evidence", status: "waiting", searches: 0, fetches: 0, sources: 0 },
 ];
 
 function researcherNode(sub: SubQuestion): AgentNode {
@@ -122,7 +111,6 @@ export default function Home() {
 
   const abortRef = useRef<AbortController | null>(null);
   const logId = useRef(0);
-  const logEnd = useRef<HTMLDivElement>(null);
   const startedAt = useRef(0);
   const seenSources = useRef(new Set<string>());
   const thoughts = useRef<Record<string, string>>({});
@@ -141,10 +129,6 @@ export default function Home() {
       .then((d) => setServerKeys({ gemini: Boolean(d.gemini), tavily: Boolean(d.tavily) }))
       .catch(() => setServerKeys({ gemini: false, tavily: false }));
   }, []);
-
-  useEffect(() => {
-    logEnd.current?.scrollIntoView({ block: "nearest" });
-  }, [log]);
 
   // Scroll the preview to a highlighted block once it has been rendered.
   useEffect(() => {
@@ -353,13 +337,13 @@ export default function Home() {
       agentCount++;
       updateAgent("C", { status: "running" });
       setChecking(true);
-      addLog("C", "CHECK", "Checking every key finding against the evidence");
+      addLog("C", "CHECK", "Checking the key claims against the evidence");
       try {
         const verified = await postJson<{ check: FactCheck; usage: Usage }>("/api/verify", { report: written, notes: gathered }, ac.signal);
         addUsage(total, verified.usage);
         setCheck(verified.check);
         updateAgent("C", { status: "done", detail: `Trust score ${verified.check.score}%` });
-        addLog("C", "DONE", `Trust score ${verified.check.score}% across ${verified.check.claims.length} findings`);
+        addLog("C", "DONE", `Trust score ${verified.check.score}% across ${verified.check.claims.length} claims`);
         persist({ id, check: verified.check });
       } catch (err) {
         if (ac.signal.aborted) throw err;
@@ -555,8 +539,8 @@ export default function Home() {
               DIG<span style={{ color: "var(--pink)" }}>.</span>
             </h1>
             <p className="mt-3 max-w-xl font-mono text-sm font-bold uppercase">
-              A team of AI agents that researches any question: a planner splits it up, researchers search the web in
-              parallel, a writer drafts a cited report and a fact-checker grades every claim.
+              A team of AI agents that researches any topic: a planner splits it up, researchers search the web and
+              Wikipedia in parallel, a writer drafts an in-depth formal report and a fact-checker grades its key claims.
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -575,7 +559,7 @@ export default function Home() {
         {/* query */}
         <form onSubmit={run} className="box p-5 sm:p-7 no-print">
           <div className="mb-3 flex items-center justify-between">
-            <span className="label">01 / Your question</span>
+            <span className="label">01 / Report topic</span>
             <span className="font-mono text-xs font-bold">{topic.length}/500</span>
           </div>
           <textarea
@@ -587,7 +571,7 @@ export default function Home() {
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) run();
             }}
-            placeholder="What do you want to know? e.g. Are solid-state batteries ready for mass-market EVs?"
+            placeholder="Enter the topic of your report, e.g. Plastic pollution in the oceans"
             disabled={running}
           />
           <div className="mt-3 flex flex-wrap gap-2">
@@ -671,27 +655,6 @@ export default function Home() {
                     onAdd={addAnswer}
                   />
                 )}
-
-                <div className="box">
-                  <div className="flex items-center justify-between border-b-[3px] border-black px-4 py-3" style={{ background: "var(--yellow)" }}>
-                    <span className="font-display text-lg">AGENT LOG</span>
-                    <span className="font-mono text-sm font-bold">{log.length}</span>
-                  </div>
-                  <div className="scroll-thin max-h-[300px] overflow-y-auto">
-                    {log.map((l) => (
-                      <div key={l.id} className="log-row" style={{ gridTemplateColumns: "40px 58px 1fr" }}>
-                        <div className="log-tag" style={{ background: "var(--ink)", color: "var(--yellow)" }}>
-                          {l.agent === "SYS" ? "··" : l.agent}
-                        </div>
-                        <div className="log-tag" style={{ background: TAG_COLORS[l.kind], color: l.kind === "READ" || l.kind === "ERR" ? "var(--white)" : "var(--ink)" }}>
-                          {l.kind}
-                        </div>
-                        <div className="log-text">{l.text}</div>
-                      </div>
-                    ))}
-                    <div ref={logEnd} />
-                  </div>
-                </div>
 
                 {running && (
                   <div className="box" style={{ background: "var(--ink)", color: "var(--green)" }}>
@@ -808,9 +771,9 @@ export default function Home() {
           <section className="mt-10 grid gap-6 sm:grid-cols-2 lg:grid-cols-4 no-print">
             {[
               ["01", "PLAN", "A planner agent splits your question into research angles.", "var(--yellow)"],
-              ["02", "RESEARCH", "One researcher agent per angle searches and reads the web, all in parallel.", "var(--pink)"],
-              ["03", "WRITE", "A writer agent drafts a formal, cited report you can download as Word.", "var(--blue)"],
-              ["04", "VERIFY + ASK", "A fact-checker grades every finding. Ask questions: report first, then the web.", "var(--green)"],
+              ["02", "RESEARCH", "One researcher per angle searches the web and Wikipedia, all in parallel.", "var(--pink)"],
+              ["03", "WRITE", "A writer drafts an in-depth report: abstract, explanation, statistics, solutions, block diagram. Download as Word.", "var(--blue)"],
+              ["04", "VERIFY + ASK", "A fact-checker grades the key claims. Ask questions: report first, then the web.", "var(--green)"],
             ].map(([n, t, d, c]) => (
               <div key={n} className="box p-5" style={{ background: c, color: c === "var(--blue)" ? "var(--white)" : "var(--ink)" }}>
                 <div className="font-mono text-sm font-bold">{n}</div>
