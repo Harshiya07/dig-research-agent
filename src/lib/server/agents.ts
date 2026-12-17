@@ -12,7 +12,7 @@ import {
   type SubQuestion,
   type Usage,
 } from "@/lib/types";
-import { emptyUsage, jsonGemini, streamGemini, UserFacingError, type Emit } from "./llm";
+import { emptyUsage, jsonGemini, streamGemini, ThinkingLevel, UserFacingError, type Emit } from "./llm";
 import { webSearch, type SearchHit } from "./tavily";
 
 function today(): string {
@@ -62,6 +62,7 @@ export async function runPlanner(opts: {
     apiKey: opts.apiKey,
     usage,
     signal: opts.signal,
+    thinking: ThinkingLevel.LOW,
     schema: jsonSchema(PlanSchema),
     parse: (d) => PlanSchema.parse(d),
     system: `You are the planning agent of a research team. Today is ${today()}.
@@ -129,6 +130,8 @@ export async function runResearcher(opts: {
     usage,
     emit,
     signal,
+    tier: "fast",
+    thinking: ThinkingLevel.LOW,
     system: `You are a research agent on a team. Today is ${today()}.
 The team is answering: "${topic}"
 Your assignment is ONE sub-question. You are given web pages found by search. Read them and extract the evidence that answers your sub-question.
@@ -172,6 +175,8 @@ export async function runWriter(opts: {
     streamText: true,
     system: `You are the writing agent of a research team. Today is ${today()}.
 You receive research notes gathered by other agents. Write the final report using ONLY facts from those notes, and cite them with the Markdown links the notes contain. Do not add facts or URLs that are not in the notes.
+
+Never use LaTeX or $ math notation; write formulas and units as plain text (for example Li2S, CO2, 300 Wh/kg).
 
 Output the report only, in GitHub-flavored Markdown:
 # ${plan.title}
@@ -226,6 +231,7 @@ export async function runFactChecker(opts: {
     apiKey: opts.apiKey,
     usage,
     signal: opts.signal,
+    thinking: ThinkingLevel.LOW,
     schema: jsonSchema(FactCheckSchema),
     parse: (d) => FactCheckSchema.parse(d),
     system: `You are a strict fact-checking agent. You get a research report and the evidence (research notes with quotes and source links) it was written from.
@@ -276,7 +282,7 @@ export async function runChat(opts: {
   const system = `You are the follow-up assistant for a research report. Today is ${today()}.
 Answer the user's questions about the report below. Base answers on the report and its evidence first, and cite sources as Markdown links.
 ${canSearch ? "If the question needs information the evidence lacks (for example newer data), call the web_search tool, then say the answer comes from a new search and cite those pages." : ""}
-Be concise: short paragraphs or bullets, under 250 words unless asked for more.
+Be concise: short paragraphs or bullets, under 250 words unless asked for more. Never use LaTeX or $ math notation; write formulas as plain text (for example Li2S).
 
 Original question: ${opts.topic}
 
@@ -295,6 +301,8 @@ ${formatNotes(opts.notes)}
       usage,
       emit,
       signal,
+      tier: "fast",
+      thinking: ThinkingLevel.LOW,
       streamText: true,
       system,
       contents,

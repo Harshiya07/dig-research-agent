@@ -512,11 +512,21 @@ export default function Home() {
               </div>
             </div>
             {running ? (
-              <button type="button" className="btn btn-big btn-ink" onClick={() => abortRef.current?.abort()}>
+              <button
+                key="stop"
+                type="button"
+                className="btn btn-big btn-ink"
+                onClick={(e) => {
+                  // Without preventDefault, React can swap in the submit button during
+                  // this click and the browser would treat it as "Dig in".
+                  e.preventDefault();
+                  abortRef.current?.abort();
+                }}
+              >
                 ■ Stop
               </button>
             ) : (
-              <button type="submit" className="btn btn-big btn-pink" disabled={topic.trim().length < 3}>
+              <button key="run" type="submit" className="btn btn-big btn-pink" disabled={topic.trim().length < 3}>
                 Dig in →
               </button>
             )}

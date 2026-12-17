@@ -139,11 +139,19 @@ export default function ChatPanel({
             disabled={busy}
           />
           {busy ? (
-            <button type="button" className="btn btn-ink" onClick={() => abortRef.current?.abort()}>
+            <button
+              key="stop"
+              type="button"
+              className="btn btn-ink"
+              onClick={(e) => {
+                e.preventDefault();
+                abortRef.current?.abort();
+              }}
+            >
               Stop
             </button>
           ) : (
-            <button type="submit" className="btn btn-pink" disabled={!input.trim()}>
+            <button key="ask" type="submit" className="btn btn-pink" disabled={!input.trim()}>
               Ask
             </button>
           )}
