@@ -1,7 +1,10 @@
 import { connection } from "next/server";
 
-/** Tells the browser whether the server has its own API key configured. */
+/** Tells the browser which free API keys the server already has. */
 export async function GET() {
   await connection();
-  return Response.json({ serverKey: Boolean(process.env.ANTHROPIC_API_KEY) });
+  return Response.json({
+    gemini: Boolean(process.env.GEMINI_API_KEY),
+    tavily: Boolean(process.env.TAVILY_API_KEY),
+  });
 }

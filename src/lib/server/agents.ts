@@ -1,5 +1,4 @@
-import type Anthropic from "@anthropic-ai/sdk";
-import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import type { Content } from "@google/genai";
 import { z } from "zod";
 import {
   DEPTH_SETTINGS,
@@ -9,20 +8,28 @@ import {
   type FactCheck,
   type Plan,
   type ResearchNote,
+  type Source,
   type SubQuestion,
   type Usage,
 } from "@/lib/types";
-import { MODEL, addUsage, emptyUsage, runAgentTurn, type Emit } from "./llm";
-
-// Server-side fallback: if Opus declines a request for safety reasons,
-// the API re-runs it on a fallback model chosen for the refusal category.
-const FALLBACK = {
-  betas: ["server-side-fallback-2026-07-01"],
-  fallbacks: "default" as const,
-};
+import { emptyUsage, jsonGemini, streamGemini, UserFacingError, type Emit } from "./llm";
+import { webSearch, type SearchHit } from "./tavily";
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+/** Zod schema → plain JSON Schema for Gemini's structured output. */
+function jsonSchema(schema: z.ZodType): unknown {
+  const json = z.toJSONSchema(schema) as Record<string, unknown>;
+  delete json.$schema;
+  return json;
+}
+
+function formatNotes(notes: ResearchNote[]): string {
+  return notes
+    .map((n) => `<research id="${n.id}" question="${n.question.replace(/"/g, "'")}">\n${n.notes}\n</research>`)
+    .join("\n\n");
 }
 
 /* ------------------------------------------------------------------ */
@@ -35,89 +42,111 @@ const PlanSchema = z.object({
   subquestions: z
     .array(
       z.object({
-        question: z.string().describe("A focused, searchable research question"),
+        question: z.string().describe("A focused research question"),
         angle: z.string().describe("2-4 word label for this angle, e.g. 'Cost data' or 'Critics'"),
+        queries: z.array(z.string()).describe("Web search queries for this sub-question, short and specific"),
       }),
     )
     .describe("Distinct, non-overlapping sub-questions that together answer the main question"),
 });
 
-export async function runPlanner(
-  client: Anthropic,
-  topic: string,
-  depth: Depth,
-): Promise<{ plan: Plan; usage: Usage }> {
-  const n = DEPTH_SETTINGS[depth].questions;
-  const response = await client.messages.parse({
-    model: MODEL,
-    max_tokens: 4000,
-    output_config: { effort: "low", format: zodOutputFormat(PlanSchema) },
-    system: `You are the planning agent in a research team. Today is ${today()}.
-Break the user's question into exactly ${n} distinct sub-questions that separate researchers can investigate in parallel.
-Cover different angles (for example: core facts and data, recent developments, expert or critical views, practical implications). Avoid overlap. Each sub-question must be answerable with web search.`,
-    messages: [{ role: "user", content: topic }],
+export async function runPlanner(opts: {
+  apiKey: string;
+  topic: string;
+  depth: Depth;
+  signal?: AbortSignal;
+}): Promise<{ plan: Plan; usage: Usage }> {
+  const cfg = DEPTH_SETTINGS[opts.depth];
+  const usage = emptyUsage();
+  const parsed = await jsonGemini({
+    apiKey: opts.apiKey,
+    usage,
+    signal: opts.signal,
+    schema: jsonSchema(PlanSchema),
+    parse: (d) => PlanSchema.parse(d),
+    system: `You are the planning agent of a research team. Today is ${today()}.
+Break the user's question into exactly ${cfg.questions} distinct sub-questions that separate researchers will investigate in parallel.
+Cover different angles (for example: core facts and data, recent developments, expert or critical views, practical implications). Avoid overlap.
+For each sub-question write exactly ${cfg.queries} web search ${cfg.queries === 1 ? "query" : "queries"}: short (3-8 words), specific, like what an expert would type into a search engine. Add the year when recency matters.`,
+    prompt: opts.topic,
   });
 
-  if (response.stop_reason === "refusal") throw new Error("The planner declined this topic. Try rephrasing it.");
-  const parsed = response.parsed_output;
-  if (!parsed || parsed.subquestions.length === 0) throw new Error("The planner returned no plan. Try again.");
-
-  const usage = emptyUsage();
-  addUsage(usage, response.usage);
-  const subquestions: SubQuestion[] = parsed.subquestions.slice(0, n).map((s, i) => ({
+  if (parsed.subquestions.length === 0) throw new UserFacingError("The planner returned no plan. Try again.");
+  const subquestions: SubQuestion[] = parsed.subquestions.slice(0, cfg.questions).map((s, i) => ({
     id: `R${i + 1}`,
     question: s.question,
     angle: s.angle,
+    queries: (s.queries.length ? s.queries : [s.question]).slice(0, cfg.queries),
   }));
   return { plan: { title: parsed.title, approach: parsed.approach, subquestions }, usage };
 }
 
 /* ------------------------------------------------------------------ */
-/* 2. RESEARCHER: investigates one sub-question on the web.             */
+/* 2. RESEARCHER: searches the web for one sub-question, reads the      */
+/*    pages and writes evidence notes with quotes and links.            */
 /* ------------------------------------------------------------------ */
 
+function formatHits(hits: SearchHit[]): string {
+  return hits
+    .map((h, i) => `<page n="${i + 1}" title="${h.title.replace(/"/g, "'")}" url="${h.url}">\n${h.content}\n</page>`)
+    .join("\n\n");
+}
+
 export async function runResearcher(opts: {
-  client: Anthropic;
+  geminiKey: string;
+  tavilyKey: string;
   topic: string;
   sub: SubQuestion;
   depth: Depth;
   emit: Emit;
   signal?: AbortSignal;
 }): Promise<{ note: ResearchNote; usage: Usage }> {
-  const { client, topic, sub, depth, emit, signal } = opts;
-  const cfg = DEPTH_SETTINGS[depth];
-  const sources: { title: string; url: string }[] = [];
+  const { topic, sub, emit, signal } = opts;
+  const cfg = DEPTH_SETTINGS[opts.depth];
+  const usage = emptyUsage();
+  const hits: SearchHit[] = [];
+  const seen = new Set<string>();
 
-  const { text, usage } = await runAgentTurn({
-    client,
-    emit: (e) => {
-      if (e.type === "source") sources.push({ title: e.title, url: e.url });
-      emit(e);
-    },
+  // Step 1: search the web (Tavily returns page text, so this also "reads" the pages).
+  for (const query of sub.queries.slice(0, cfg.queries)) {
+    emit({ type: "search", query });
+    usage.searches++;
+    const results = await webSearch({ apiKey: opts.tavilyKey, query, maxResults: cfg.results, signal });
+    for (const r of results) {
+      if (seen.has(r.url)) continue;
+      seen.add(r.url);
+      hits.push(r);
+      usage.fetches++;
+      emit({ type: "fetch", url: r.url });
+      emit({ type: "source", title: r.title, url: r.url });
+    }
+  }
+  if (hits.length === 0) throw new UserFacingError("Web search found nothing for this angle.");
+
+  // Step 2: read the pages and write evidence notes.
+  const { text } = await streamGemini({
+    apiKey: opts.geminiKey,
+    usage,
+    emit,
     signal,
-    params: {
-      model: MODEL,
-      max_tokens: 16000,
-      ...FALLBACK,
-      thinking: { type: "adaptive", display: "summarized" },
-      output_config: { effort: "low" },
-      tools: [
-        { type: "web_search_20260318", name: "web_search", max_uses: cfg.searches },
-        { type: "web_fetch_20260318", name: "web_fetch", max_uses: cfg.fetches },
-      ],
-      system: `You are a research agent on a team. Today is ${today()}.
+    system: `You are a research agent on a team. Today is ${today()}.
 The team is answering: "${topic}"
-Your assignment is ONE sub-question. Investigate it with web search, and open pages with web_fetch when snippets are not enough. Prefer primary sources, official data and reputable outlets.
+Your assignment is ONE sub-question. You are given web pages found by search. Read them and extract the evidence that answers your sub-question.
 
-When done, output research notes only (no preamble) in this format:
-- One bullet per fact: the fact with specific numbers, dates and names, then a short supporting quote in quotation marks, then the source as a Markdown link [Publisher or title](url).
-- 5-10 bullets. Then a final line starting "Caveats:" noting conflicts, gaps or weak evidence.
-Only state facts you saw in a source. Never invent URLs.`,
-    },
-    messages: [{ role: "user", content: `Sub-question (${sub.angle}): ${sub.question}` }],
+Output research notes only (no preamble), in this format:
+- One bullet per fact: the fact with specific numbers, dates and names, then a short supporting quote copied from the page in quotation marks, then the source as a Markdown link [Page title or publisher](url).
+- 5-10 bullets, most important first. Then a final line starting "Caveats:" noting conflicts, gaps, outdated or weak evidence.
+Only state facts that appear in the pages. Use only URLs from the pages. If the pages do not answer the sub-question, say so.`,
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: `Sub-question (${sub.angle}): ${sub.question}\n\n${formatHits(hits)}` }],
+      },
+    ],
   });
 
-  if (!text) throw new Error("Researcher returned no notes.");
+  if (!text) throw new UserFacingError("Researcher returned no notes.");
+  const sources: Source[] = hits.map((h) => ({ title: h.title, url: h.url }));
   return { note: { id: sub.id, question: sub.question, notes: text, sources }, usage };
 }
 
@@ -125,33 +154,23 @@ Only state facts you saw in a source. Never invent URLs.`,
 /* 3. WRITER: turns all research notes into one cited report.           */
 /* ------------------------------------------------------------------ */
 
-function formatNotes(notes: ResearchNote[]): string {
-  return notes
-    .map((n) => `<research id="${n.id}" question="${n.question.replace(/"/g, "'")}">\n${n.notes}\n</research>`)
-    .join("\n\n");
-}
-
 export async function runWriter(opts: {
-  client: Anthropic;
+  apiKey: string;
   topic: string;
   plan: Plan;
   notes: ResearchNote[];
   emit: Emit;
   signal?: AbortSignal;
 }): Promise<{ report: string; usage: Usage }> {
-  const { client, topic, plan, notes, emit, signal } = opts;
-  const { text, usage, stopReason } = await runAgentTurn({
-    client,
+  const { topic, plan, notes, emit, signal } = opts;
+  const usage = emptyUsage();
+  const { text } = await streamGemini({
+    apiKey: opts.apiKey,
+    usage,
     emit,
     signal,
     streamText: true,
-    params: {
-      model: MODEL,
-      max_tokens: 32000,
-      ...FALLBACK,
-      thinking: { type: "adaptive", display: "summarized" },
-      output_config: { effort: "medium" },
-      system: `You are the writing agent of a research team. Today is ${today()}.
+    system: `You are the writing agent of a research team. Today is ${today()}.
 You receive research notes gathered by other agents. Write the final report using ONLY facts from those notes, and cite them with the Markdown links the notes contain. Do not add facts or URLs that are not in the notes.
 
 Output the report only, in GitHub-flavored Markdown:
@@ -165,15 +184,14 @@ A table with columns: Source | Type | Main claim | Credibility. Then one short p
 Bullets on what is uncertain, contested or missing from the evidence.
 ## Sources
 A numbered list of every source cited, as [Title](url).`,
-    },
-    messages: [
+    contents: [
       {
         role: "user",
-        content: `Question: ${topic}\n\nResearch plan: ${plan.approach}\n\n${formatNotes(notes)}`,
+        parts: [{ text: `Question: ${topic}\n\nResearch plan: ${plan.approach}\n\n${formatNotes(notes)}` }],
       },
     ],
   });
-  if (stopReason === "max_tokens") emit({ type: "status", text: "Report hit the length limit and may be cut off." });
+  if (!text) throw new UserFacingError("The writer returned an empty report.");
   return { report: text, usage };
 }
 
@@ -182,7 +200,7 @@ A numbered list of every source cited, as [Title](url).`,
 /* ------------------------------------------------------------------ */
 
 const FactCheckSchema = z.object({
-  summary: z.string().describe("Two sentences on overall reliability of the report"),
+  summary: z.string().describe("Two sentences on the overall reliability of the report"),
   claims: z.array(
     z.object({
       finding: z.number().int().describe("The number of the finding in the Key findings list"),
@@ -198,32 +216,26 @@ const FactCheckSchema = z.object({
 const VERDICT_WEIGHT: Record<ClaimCheck["verdict"], number> = { verified: 1, weak: 0.5, unsupported: 0 };
 
 export async function runFactChecker(opts: {
-  client: Anthropic;
+  apiKey: string;
   report: string;
   notes: ResearchNote[];
+  signal?: AbortSignal;
 }): Promise<{ check: FactCheck; usage: Usage }> {
-  const { client, report, notes } = opts;
-  const response = await client.messages.parse({
-    model: MODEL,
-    max_tokens: 16000,
-    output_config: { effort: "medium", format: zodOutputFormat(FactCheckSchema) },
+  const usage = emptyUsage();
+  const parsed = await jsonGemini({
+    apiKey: opts.apiKey,
+    usage,
+    signal: opts.signal,
+    schema: jsonSchema(FactCheckSchema),
+    parse: (d) => FactCheckSchema.parse(d),
     system: `You are a strict fact-checking agent. You get a research report and the evidence (research notes with quotes and source links) it was written from.
 For EVERY item in the report's "Key findings" list, check whether the evidence supports it:
 - verified: the evidence clearly states it, with a matching quote or number.
 - weak: partly supported, overstated, vague, from a single low-quality source, or numbers do not quite match.
 - unsupported: the evidence does not contain it, or contradicts it.
 Judge only against the evidence provided. Be skeptical; do not give credit for plausible-sounding claims that are not in the evidence.`,
-    messages: [
-      {
-        role: "user",
-        content: `<report>\n${report}\n</report>\n\n<evidence>\n${formatNotes(notes)}\n</evidence>`,
-      },
-    ],
+    prompt: `<report>\n${opts.report}\n</report>\n\n<evidence>\n${formatNotes(opts.notes)}\n</evidence>`,
   });
-
-  if (response.stop_reason === "refusal") throw new Error("The fact-checker declined this report.");
-  const parsed = response.parsed_output;
-  if (!parsed) throw new Error("The fact-checker returned no result.");
 
   const claims: ClaimCheck[] = parsed.claims.map((c) => ({
     ...c,
@@ -233,17 +245,19 @@ Judge only against the evidence provided. Be skeptical; do not give credit for p
   const score = claims.length
     ? Math.round((claims.reduce((s, c) => s + VERDICT_WEIGHT[c.verdict], 0) / claims.length) * 100)
     : 0;
-  const usage = emptyUsage();
-  addUsage(usage, response.usage);
   return { check: { score, summary: parsed.summary, claims }, usage };
 }
 
 /* ------------------------------------------------------------------ */
-/* 5. CHAT: answers follow-up questions about the finished report.     */
+/* 5. CHAT: answers follow-up questions. It can decide to call a        */
+/*    web_search tool (function calling) when the report is not enough. */
 /* ------------------------------------------------------------------ */
 
+const MAX_TOOL_ROUNDS = 2;
+
 export async function runChat(opts: {
-  client: Anthropic;
+  geminiKey: string;
+  tavilyKey?: string;
   topic: string;
   report: string;
   notes: ResearchNote[];
@@ -251,33 +265,83 @@ export async function runChat(opts: {
   emit: Emit;
   signal?: AbortSignal;
 }): Promise<{ usage: Usage }> {
-  const { client, topic, report, notes, history, emit, signal } = opts;
-  const { usage } = await runAgentTurn({
-    client,
-    emit,
-    signal,
-    streamText: true,
-    params: {
-      model: MODEL,
-      max_tokens: 16000,
-      ...FALLBACK,
-      thinking: { type: "adaptive", display: "summarized" },
-      output_config: { effort: "low" },
-      tools: [{ type: "web_search_20260318", name: "web_search", max_uses: 2 }],
-      system: `You are the follow-up assistant for a research report. Today is ${today()}.
-Answer the user's questions about the report below. Base answers on the report and its evidence first, and cite sources as Markdown links. If the question needs information the evidence lacks, you may use web_search (at most twice) and say that the answer comes from new searching. Be concise: short paragraphs or bullets, under 250 words unless asked for more.
+  const { emit, signal } = opts;
+  const usage = emptyUsage();
+  const contents: Content[] = opts.history.map((m) => ({
+    role: m.role === "assistant" ? "model" : "user",
+    parts: [{ text: m.content }],
+  }));
+  const canSearch = Boolean(opts.tavilyKey);
 
-Original question: ${topic}
+  const system = `You are the follow-up assistant for a research report. Today is ${today()}.
+Answer the user's questions about the report below. Base answers on the report and its evidence first, and cite sources as Markdown links.
+${canSearch ? "If the question needs information the evidence lacks (for example newer data), call the web_search tool, then say the answer comes from a new search and cite those pages." : ""}
+Be concise: short paragraphs or bullets, under 250 words unless asked for more.
+
+Original question: ${opts.topic}
 
 <report>
-${report}
+${opts.report}
 </report>
 
 <evidence>
-${formatNotes(notes)}
-</evidence>`,
-    },
-    messages: history.map((m) => ({ role: m.role, content: m.content })),
-  });
+${formatNotes(opts.notes)}
+</evidence>`;
+
+  for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+    const allowTools = canSearch && round < MAX_TOOL_ROUNDS;
+    const { parts } = await streamGemini({
+      apiKey: opts.geminiKey,
+      usage,
+      emit,
+      signal,
+      streamText: true,
+      system,
+      contents,
+      config: allowTools
+        ? {
+            tools: [
+              {
+                functionDeclarations: [
+                  {
+                    name: "web_search",
+                    description: "Search the web for up-to-date information. Returns pages with their text.",
+                    parametersJsonSchema: {
+                      type: "object",
+                      properties: { query: { type: "string", description: "A short, specific search query" } },
+                      required: ["query"],
+                    },
+                  },
+                ],
+              },
+            ],
+          }
+        : undefined,
+    });
+
+    const calls = parts.filter((p) => p.functionCall);
+    if (!calls.length) break;
+
+    // The model asked to search: run it, then give it the results and continue.
+    contents.push({ role: "model", parts });
+    const responses = [];
+    for (const p of calls) {
+      const query = String((p.functionCall!.args as { query?: unknown })?.query ?? "").slice(0, 300);
+      emit({ type: "search", query });
+      usage.searches++;
+      const hits = query
+        ? await webSearch({ apiKey: opts.tavilyKey!, query, maxResults: 4, signal })
+        : [];
+      hits.forEach((h) => emit({ type: "source", title: h.title, url: h.url }));
+      responses.push({
+        functionResponse: {
+          id: p.functionCall!.id,
+          name: "web_search",
+          response: { results: hits.map((h) => ({ title: h.title, url: h.url, text: h.content.slice(0, 2000) })) },
+        },
+      });
+    }
+    contents.push({ role: "user", parts: responses });
+  }
   return { usage };
 }

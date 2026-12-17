@@ -6,7 +6,7 @@ import ChatPanel from "@/components/ChatPanel";
 import FactCheckPanel, { TrustBadge } from "@/components/FactCheckPanel";
 import Markdown from "@/components/Markdown";
 import SettingsModal from "@/components/SettingsModal";
-import { getStoredKey, postJson, postStream, setStoredKey } from "@/lib/client/api";
+import { getStoredKeys, postJson, postStream, setStoredKey, type KeyName, type StoredKeys } from "@/lib/client/api";
 import {
   DEPTH_SETTINGS,
   type ChatMessage,
@@ -105,8 +105,8 @@ export default function Home() {
   const [chat, setChat] = useState<ChatMessage[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [error, setError] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [serverKey, setServerKey] = useState<boolean | null>(null);
+  const [keys, setKeys] = useState<StoredKeys>({ gemini: "", tavily: "" });
+  const [serverKeys, setServerKeys] = useState<Record<KeyName, boolean> | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [history, setHistory] = useState<Saved[]>([]);
   const [copied, setCopied] = useState(false);
@@ -124,14 +124,14 @@ export default function Home() {
   // localStorage only exists in the browser, so it is read after hydration.
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setApiKey(getStoredKey());
+    setKeys(getStoredKeys());
     try {
       setHistory(JSON.parse(localStorage.getItem(HISTORY_STORE) ?? "[]"));
     } catch {}
     fetch("/api/config")
       .then((r) => r.json())
-      .then((d) => setServerKey(Boolean(d.serverKey)))
-      .catch(() => setServerKey(false));
+      .then((d) => setServerKeys({ gemini: Boolean(d.gemini), tavily: Boolean(d.tavily) }))
+      .catch(() => setServerKeys({ gemini: false, tavily: false }));
   }, []);
 
   useEffect(() => {
@@ -180,12 +180,13 @@ export default function Home() {
     });
   }, []);
 
-  const saveKey = (k: string) => {
-    setApiKey(k);
-    setStoredKey(k);
+  const saveKey = (name: KeyName, value: string) => {
+    setKeys((k) => ({ ...k, [name]: value }));
+    setStoredKey(name, value);
   };
 
-  const needsKey = serverKey === false && !apiKey;
+  const keysReady = serverKeys !== null && (serverKeys.gemini || !!keys.gemini) && (serverKeys.tavily || !!keys.tavily);
+  const needsKey = serverKeys !== null && !keysReady;
 
   /** One researcher agent: streams its progress and returns its notes. */
   async function research(t: string, sub: SubQuestion, total: Usage, signal: AbortSignal): Promise<ResearchNote> {
@@ -449,9 +450,9 @@ export default function Home() {
           <div className="flex items-center gap-3">
             <span
               className="label"
-              style={{ background: serverKey || apiKey ? "var(--green)" : "var(--red)", color: "var(--ink)", border: "2px solid var(--ink)" }}
+              style={{ background: keysReady ? "var(--green)" : "var(--red)", color: "var(--ink)", border: "2px solid var(--ink)" }}
             >
-              {serverKey === null ? "…" : serverKey || apiKey ? "● KEY READY" : "● NO KEY"}
+              {serverKeys === null ? "…" : keysReady ? "● KEYS READY" : "● ADD FREE KEYS"}
             </span>
             <button className="btn btn-yellow" onClick={() => setShowSettings(true)}>
               ⚙ Settings
@@ -653,12 +654,13 @@ export default function Home() {
                 )}
 
                 {stats && (
-                  <div className="grid grid-cols-2 border-t-[3px] border-black font-mono text-xs font-bold sm:grid-cols-5 no-print">
+                  <div className="grid grid-cols-2 border-t-[3px] border-black font-mono text-xs font-bold sm:grid-cols-6 no-print">
                     <Cell label="time" value={`${(stats.elapsedMs / 1000).toFixed(0)}s`} />
                     <Cell label="agents" value={stats.agents} />
                     <Cell label="searches" value={stats.searches} />
                     <Cell label="pages read" value={stats.fetches} />
                     <Cell label="tokens" value={(stats.input + stats.output).toLocaleString()} />
+                    <Cell label="cost" value="$0.00" />
                   </div>
                 )}
               </article>
@@ -713,12 +715,12 @@ export default function Home() {
         )}
 
         <footer className="mt-16 border-t-[3px] border-black pt-4 font-mono text-xs font-bold uppercase no-print">
-          DIG · multi-agent research · reports can be wrong, so check the sources and the fact-check.
+          DIG · multi-agent research on free Gemini + Tavily · reports can be wrong, so check the sources and the fact-check.
         </footer>
       </div>
 
       {showSettings && (
-        <SettingsModal serverKey={serverKey} apiKey={apiKey} onKey={saveKey} onClose={() => setShowSettings(false)} />
+        <SettingsModal serverKeys={serverKeys} keys={keys} onKey={saveKey} onClose={() => setShowSettings(false)} />
       )}
     </main>
   );

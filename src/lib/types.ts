@@ -4,16 +4,16 @@ export type Depth = "quick" | "standard" | "deep";
 
 export const DEPTH_SETTINGS: Record<
   Depth,
-  { questions: number; searches: number; fetches: number; label: string; hint: string }
+  { questions: number; queries: number; results: number; label: string; hint: string }
 > = {
-  quick: { questions: 2, searches: 2, fetches: 1, label: "QUICK", hint: "2 researchers · ~1 min" },
-  standard: { questions: 3, searches: 3, fetches: 2, label: "STANDARD", hint: "3 researchers · ~2 min" },
-  deep: { questions: 4, searches: 4, fetches: 3, label: "DEEP", hint: "4 researchers · ~3 min" },
+  quick: { questions: 2, queries: 1, results: 4, label: "QUICK", hint: "2 researchers · 2 searches" },
+  standard: { questions: 3, queries: 2, results: 4, label: "STANDARD", hint: "3 researchers · 6 searches" },
+  deep: { questions: 4, queries: 2, results: 5, label: "DEEP", hint: "4 researchers · 8 searches" },
 };
 
 export type Source = { title: string; url: string };
 
-export type SubQuestion = { id: string; question: string; angle: string };
+export type SubQuestion = { id: string; question: string; angle: string; queries: string[] };
 
 export type Plan = { title: string; approach: string; subquestions: SubQuestion[] };
 

@@ -39,7 +39,12 @@ export function planOf(v: unknown): Plan | null {
   if (!title || !Array.isArray(p?.subquestions)) return null;
   const subquestions = p.subquestions
     .slice(0, 6)
-    .map((s) => ({ id: str(s?.id, 10) ?? "", question: str(s?.question, 600) ?? "", angle: str(s?.angle, 80) ?? "" }))
+    .map((s) => ({
+      id: str(s?.id, 10) ?? "",
+      question: str(s?.question, 600) ?? "",
+      angle: str(s?.angle, 80) ?? "",
+      queries: Array.isArray(s?.queries) ? s.queries.filter((q) => typeof q === "string").slice(0, 3) : [],
+    }))
     .filter((s) => s.id && s.question);
   return subquestions.length ? { title, approach, subquestions } : null;
 }

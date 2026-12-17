@@ -1,36 +1,49 @@
-import Anthropic from "@anthropic-ai/sdk";
+import { ApiError, GoogleGenAI, type Content, type GenerateContentConfig, type Part } from "@google/genai";
 import type { StreamEvent, Usage } from "@/lib/types";
 
-export const MODEL = "claude-opus-5-5";
+/**
+ * Free Gemini models, best first. Each model has its own free-tier quota, so
+ * when one is rate limited (HTTP 429) the next one is tried.
+ */
+export const MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
 
 export type Emit = (e: StreamEvent) => void;
 
-/** API key from the request header (bring-your-own-key) or the server environment. */
-export function resolveApiKey(req: Request): string | null {
-  return req.headers.get("x-user-api-key")?.trim() || process.env.ANTHROPIC_API_KEY || null;
+export type Keys = { gemini: string; tavily: string };
+
+/** Keys come from request headers (bring-your-own-key) or the server environment. */
+export function resolveKeys(req: Request): Partial<Keys> {
+  return {
+    gemini: req.headers.get("x-gemini-key")?.trim() || process.env.GEMINI_API_KEY || undefined,
+    tavily: req.headers.get("x-tavily-key")?.trim() || process.env.TAVILY_API_KEY || undefined,
+  };
 }
 
-export function makeClient(apiKey: string): Anthropic {
-  return new Anthropic({ apiKey });
+export function missingKeys(keys: Partial<Keys>, needTavily: boolean): Response | null {
+  const missing = [!keys.gemini && "Gemini", needTavily && !keys.tavily && "Tavily"].filter(Boolean);
+  if (!missing.length) return null;
+  return Response.json(
+    { error: `Missing ${missing.join(" and ")} API key${missing.length > 1 ? "s" : ""}. Add ${missing.length > 1 ? "them" : "it"} in Settings (both are free).` },
+    { status: 401 },
+  );
 }
 
 export function emptyUsage(): Usage {
   return { input: 0, output: 0, searches: 0, fetches: 0 };
 }
 
-export function addUsage(total: Usage, u: Anthropic.Beta.BetaUsage | Anthropic.Usage): void {
-  total.input +=
-    u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
-  total.output += u.output_tokens;
-}
+export class UserFacingError extends Error {}
 
 /** Turn any thrown error into a short message that is safe to show users. */
 export function errorMessage(err: unknown): string {
-  if (err instanceof Anthropic.AuthenticationError) return "Invalid API key.";
-  if (err instanceof Anthropic.PermissionDeniedError) return "This API key is not allowed to do that.";
-  if (err instanceof Anthropic.RateLimitError) return "Rate limited. Wait a moment and try again.";
-  if (err instanceof Anthropic.BadRequestError) return `Bad request: ${err.message}`;
-  if (err instanceof Anthropic.APIError) return `API error ${err.status ?? ""}: ${err.message}`;
+  if (err instanceof UserFacingError) return err.message;
+  if (err instanceof ApiError) {
+    if (err.status === 400 && /api key/i.test(err.message)) return "Invalid Gemini API key.";
+    if (err.status === 403) return "This Gemini API key is not allowed to use this model.";
+    if (err.status === 429) return "Gemini free quota used up for now. Wait a minute (or until tomorrow) and try again.";
+    if (err.status >= 500) return "Gemini is overloaded right now. Try again in a moment.";
+    return `Gemini error ${err.status}: ${err.message.slice(0, 200)}`;
+  }
   if (err instanceof Error && err.name === "AbortError") return "Stopped.";
   if (err instanceof Error) return err.message;
   return "Something went wrong.";
@@ -79,100 +92,116 @@ export function ndjsonResponse(job: (emit: Emit) => Promise<void>): Response {
   });
 }
 
+function isRetryable(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 429 || err.status === 404 || err.status === 503);
+}
+
+function addTokens(usage: Usage, meta: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number } | undefined) {
+  if (!meta) return;
+  usage.input += meta.promptTokenCount ?? 0;
+  usage.output += (meta.candidatesTokenCount ?? 0) + (meta.thoughtsTokenCount ?? 0);
+}
+
 /**
- * Run one streaming Messages API call that may use the server-side web tools,
- * forwarding progress as events. Handles `pause_turn` (a long server-tool turn
- * the API paused) by sending the turn back so the model can carry on.
- * Returns the final text and token usage.
+ * One streaming Gemini call. Text is forwarded as `text` events (if streamText)
+ * and thought summaries as `thinking` events. Falls back to the next free model
+ * if a model is rate limited before it has produced any output.
+ * Returns the text and any function calls the model made.
  */
-export async function runAgentTurn(opts: {
-  client: Anthropic;
-  params: Omit<Anthropic.Beta.MessageCreateParamsStreaming, "stream" | "messages">;
-  messages: Anthropic.Beta.BetaMessageParam[];
+export async function streamGemini(opts: {
+  apiKey: string;
+  system: string;
+  contents: Content[];
+  config?: GenerateContentConfig;
   emit: Emit;
-  signal?: AbortSignal;
+  usage: Usage;
   streamText?: boolean;
-  maxContinuations?: number;
-}): Promise<{ text: string; usage: Usage; stopReason: string | null }> {
-  const { client, params, emit, signal, streamText = false, maxContinuations = 4 } = opts;
-  const messages = [...opts.messages];
-  const usage = emptyUsage();
-  const seen = new Set<string>();
-  let text = "";
-  let stopReason: string | null = null;
+  signal?: AbortSignal;
+}): Promise<{ text: string; parts: Part[]; model: string }> {
+  const ai = new GoogleGenAI({ apiKey: opts.apiKey });
+  let lastError: unknown;
 
-  for (let turn = 0; turn <= maxContinuations; turn++) {
-    const stream = client.beta.messages.stream({ ...params, messages }, { signal });
-
-    stream.on("thinking", (delta) => emit({ type: "thinking", text: delta }));
-    if (streamText) stream.on("text", (delta) => emit({ type: "text", text: delta }));
-    stream.on("contentBlock", (block) => {
-      if (block.type === "server_tool_use") {
-        const input = (block.input ?? {}) as { query?: string; url?: string };
-        if (block.name === "web_search" && input.query) {
-          usage.searches++;
-          emit({ type: "search", query: input.query });
-        } else if (block.name === "web_fetch" && input.url) {
-          usage.fetches++;
-          emit({ type: "fetch", url: input.url });
-        }
-      } else if (block.type === "web_search_tool_result") {
-        // A successful search returns a list; an error returns one object.
-        if (Array.isArray(block.content)) {
-          for (const r of block.content) {
-            if (r.type === "web_search_result" && !seen.has(r.url)) {
-              seen.add(r.url);
-              emit({ type: "source", title: r.title || hostOf(r.url), url: r.url });
-            }
+  for (const model of MODELS) {
+    let text = "";
+    const parts: Part[] = [];
+    try {
+      const stream = await ai.models.generateContentStream({
+        model,
+        contents: opts.contents,
+        config: {
+          systemInstruction: opts.system,
+          thinkingConfig: { includeThoughts: true },
+          abortSignal: opts.signal,
+          ...opts.config,
+        },
+      });
+      let lastMeta;
+      for await (const chunk of stream) {
+        lastMeta = chunk.usageMetadata ?? lastMeta;
+        for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
+          if (part.thought && part.text) {
+            opts.emit({ type: "thinking", text: part.text });
+          } else if (part.text) {
+            text += part.text;
+            if (opts.streamText) opts.emit({ type: "text", text: part.text });
+            parts.push({ text: part.text });
+          } else if (part.functionCall) {
+            parts.push(part);
           }
-        } else {
-          emit({ type: "status", text: `Search error: ${block.content.error_code}` });
         }
-      } else if (block.type === "web_fetch_tool_result") {
-        const c = block.content as { type: string; url?: string; error_code?: string };
-        if (c.type === "web_fetch_result" && c.url && !seen.has(c.url)) {
-          seen.add(c.url);
-          emit({ type: "source", title: hostOf(c.url), url: c.url });
-        } else if (c.error_code) {
-          emit({ type: "status", text: `Could not open page: ${c.error_code}` });
+        const reason = chunk.candidates?.[0]?.finishReason;
+        if (reason === "SAFETY" || reason === "PROHIBITED_CONTENT") {
+          throw new UserFacingError("Gemini declined this request. Try rephrasing it.");
         }
       }
-    });
-
-    const message = await stream.finalMessage();
-    addUsage(usage, message.usage);
-    stopReason = message.stop_reason;
-    for (const block of message.content) {
-      if (block.type === "text") text += block.text;
+      addTokens(opts.usage, lastMeta);
+      return { text: text.trim(), parts, model };
+    } catch (err) {
+      lastError = err;
+      // Only fall back if nothing has streamed yet, so text is never duplicated.
+      if (isRetryable(err) && !text) {
+        opts.emit({ type: "status", text: `${model} is busy or out of free quota, switching model` });
+        continue;
+      }
+      throw err;
     }
-
-    if (message.stop_reason === "pause_turn") {
-      messages.push({ role: "assistant", content: message.content });
-      continue;
-    }
-    if (message.stop_reason === "refusal") {
-      throw new Error("The model declined this request. Try rephrasing it.");
-    }
-    break;
   }
-
-  return { text: text.trim(), usage, stopReason };
+  throw lastError;
 }
 
-/** Read and size-check a JSON body. Returns a 400 Response on bad input. */
-export async function readJson<T>(req: Request, maxBytes = 400_000): Promise<T | Response> {
-  const raw = await req.text();
-  if (raw.length > maxBytes) return Response.json({ error: "Request too large." }, { status: 413 });
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return Response.json({ error: "Invalid JSON body." }, { status: 400 });
+/** One non-streaming Gemini call that must return JSON matching `schema`. */
+export async function jsonGemini<T>(opts: {
+  apiKey: string;
+  system: string;
+  prompt: string;
+  schema: unknown;
+  parse: (data: unknown) => T;
+  usage: Usage;
+  signal?: AbortSignal;
+}): Promise<T> {
+  const ai = new GoogleGenAI({ apiKey: opts.apiKey });
+  let lastError: unknown;
+  for (const model of MODELS) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: opts.prompt,
+        config: {
+          systemInstruction: opts.system,
+          responseMimeType: "application/json",
+          responseJsonSchema: opts.schema,
+          abortSignal: opts.signal,
+        },
+      });
+      addTokens(opts.usage, response.usageMetadata);
+      const raw = response.text;
+      if (!raw) throw new UserFacingError("The model returned an empty answer. Try again.");
+      return opts.parse(JSON.parse(raw));
+    } catch (err) {
+      lastError = err;
+      if (isRetryable(err)) continue;
+      throw err;
+    }
   }
-}
-
-export function noKeyResponse(): Response {
-  return Response.json(
-    { error: "No API key. Add your Anthropic API key in Settings." },
-    { status: 401 },
-  );
+  throw lastError;
 }

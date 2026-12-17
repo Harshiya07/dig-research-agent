@@ -1,5 +1,6 @@
 import { runPlanner } from "@/lib/server/agents";
-import { errorMessage, makeClient, noKeyResponse, readJson, resolveApiKey } from "@/lib/server/llm";
+import { errorMessage, missingKeys, resolveKeys } from "@/lib/server/llm";
+import { readJson } from "@/lib/server/request";
 import { bad, depthOf, topicOf } from "@/lib/server/validate";
 
 export const maxDuration = 60;
@@ -10,12 +11,12 @@ export async function POST(req: Request) {
   if (body instanceof Response) return body;
   const topic = topicOf(body.topic);
   if (!topic) return bad("Topic must be 3-500 characters.");
-  const key = resolveApiKey(req);
-  if (!key) return noKeyResponse();
+  const keys = resolveKeys(req);
+  const missing = missingKeys(keys, true);
+  if (missing) return missing;
 
   try {
-    const result = await runPlanner(makeClient(key), topic, depthOf(body.depth));
-    return Response.json(result);
+    return Response.json(await runPlanner({ apiKey: keys.gemini!, topic, depth: depthOf(body.depth), signal: req.signal }));
   } catch (err) {
     return Response.json({ error: errorMessage(err) }, { status: 502 });
   }

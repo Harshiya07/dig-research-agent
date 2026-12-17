@@ -1,19 +1,31 @@
 import type { StreamEvent } from "@/lib/types";
 
-const KEY_STORE = "dig.apiKey";
+export type KeyName = "gemini" | "tavily";
+export type StoredKeys = Record<KeyName, string>;
 
-export function getStoredKey(): string {
-  return typeof window === "undefined" ? "" : (localStorage.getItem(KEY_STORE) ?? "");
+const KEY_STORE: Record<KeyName, string> = { gemini: "dig.geminiKey", tavily: "dig.tavilyKey" };
+
+/** Keys the user pasted in Settings. They live only in this browser's localStorage. */
+export function getStoredKeys(): StoredKeys {
+  if (typeof window === "undefined") return { gemini: "", tavily: "" };
+  return {
+    gemini: localStorage.getItem(KEY_STORE.gemini) ?? "",
+    tavily: localStorage.getItem(KEY_STORE.tavily) ?? "",
+  };
 }
 
-export function setStoredKey(key: string) {
-  if (key) localStorage.setItem(KEY_STORE, key);
-  else localStorage.removeItem(KEY_STORE);
+export function setStoredKey(name: KeyName, key: string) {
+  if (key) localStorage.setItem(KEY_STORE[name], key);
+  else localStorage.removeItem(KEY_STORE[name]);
 }
 
 function headers(): HeadersInit {
-  const key = getStoredKey();
-  return { "Content-Type": "application/json", ...(key ? { "x-user-api-key": key } : {}) };
+  const keys = getStoredKeys();
+  return {
+    "Content-Type": "application/json",
+    ...(keys.gemini ? { "x-gemini-key": keys.gemini } : {}),
+    ...(keys.tavily ? { "x-tavily-key": keys.tavily } : {}),
+  };
 }
 
 async function failure(res: Response): Promise<Error> {

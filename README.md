@@ -1,45 +1,61 @@
-# DIG — AI research agent
+# DIG — multi-agent AI research
 
-DIG is an AI agent that researches a topic for you. Give it a question and it:
+DIG is a team of AI agents that researches any question and writes a cited, fact-checked report. It runs entirely on **free** services.
 
-1. **Plans** the search angles
-2. **Searches** the live web from several directions
-3. **Reads** the most promising pages in full
-4. **Compares** the sources (agreements, conflicts, credibility)
-5. **Writes** a cited Markdown report with a TL;DR, key findings, a source comparison table, open questions and a source list
+**Live demo:** https://dig-research-agent.vercel.app
 
-Everything streams live to a brutalist UI: an agent log of every search and page read, a running view of the agent's reasoning, a growing source list, and the report as it is written.
+## What it does
 
-## Features
+1. **Planner agent** splits your question into 2–4 research angles and writes search queries for each.
+2. **Researcher agents** (one per angle, all running in parallel) search the web, read the pages and write evidence notes with quotes and links.
+3. **Writer agent** merges every researcher's notes into one report: TL;DR, key findings, a source comparison table, open questions and a source list.
+4. **Fact-checker agent** checks every key finding against the evidence and grades it ✔ verified, ! weak or ✖ unsupported. The app turns the grades into a trust score.
+5. **Follow-up chat** answers questions about the report. It can decide on its own to run a new web search (function calling) when the report is not enough.
 
-- Live web search and page reading with Anthropic's server-side `web_search` and `web_fetch` tools
-- Three depth levels (quick / standard / deep) that set the search budget and reasoning effort
-- Streaming NDJSON API, so you watch progress as it happens and can stop a run at any time
-- Copy the report as Markdown, download it as `.md`, or print/save as PDF
-- The last 12 reports are kept in your browser (localStorage)
-- Bring-your-own-key: if the server has no API key, users paste their own key in Settings (it stays in their browser)
+Everything streams live to a brutalist UI: a diagram of the agent team, an agent log, the agents' thoughts, a growing source list and the report as it is written.
 
-## Tech stack
-
-- [Next.js](https://nextjs.org) (App Router) + TypeScript + Tailwind CSS
-- [`@anthropic-ai/sdk`](https://www.npmjs.com/package/@anthropic-ai/sdk), Messages API with streaming, adaptive thinking and server tools
-- `react-markdown` + `remark-gfm` for rendering reports
-
-## How the agent works
-
-`src/lib/agent.ts` sends one streaming request with the `web_search` and `web_fetch` tools enabled. Those tools run on Anthropic's servers, so the model decides on its own what to search, which pages to open and when it has enough to write. If a long turn pauses (`stop_reason: "pause_turn"`), the agent sends the turn back and the research continues. Stream events (searches, fetches, sources, reasoning summaries, report text) are forwarded to the browser as newline-delimited JSON by `src/app/api/research/route.ts`.
+## Architecture
 
 ```
-browser ──POST /api/research──▶ Next.js route ──stream──▶ Anthropic Messages API
-   ▲                                  │                     (web_search, web_fetch)
-   └────────── NDJSON events ◀────────┘
+                         ┌─────────────── browser (orchestrator) ───────────────┐
+question ─▶ /api/plan ─▶ plan ─▶ /api/research ×N (parallel) ─▶ /api/write ─▶ /api/verify ─▶ report + trust score
+                                     │                                                         │
+                                     └─ Tavily search + page text                    /api/chat (follow-ups,
+                                                                                        can call web_search)
 ```
+
+- Each agent is its own API route, so every request stays short (well inside Vercel's free-plan time limit) and the researchers run in parallel.
+- Streaming routes send newline-delimited JSON (NDJSON) events: searches, pages read, sources, thoughts and text.
+- Structured outputs: the planner and fact-checker return JSON that matches a Zod schema.
+- Free-tier resilience: if a Gemini model is rate limited, the next free model is tried automatically.
+- The trust score is computed in code from the verdicts, not by the model, so it is consistent.
+
+| Folder | What is in it |
+| --- | --- |
+| `src/lib/server/agents.ts` | The five agents and their prompts |
+| `src/lib/server/llm.ts` | Gemini calls (streaming, JSON, model fallback), error handling, NDJSON streaming |
+| `src/lib/server/tavily.ts` | Web search |
+| `src/app/api/*` | One API route per agent |
+| `src/app/page.tsx` | The orchestrator: runs the agents in order and updates the UI |
+| `src/components/*` | Agent graph, fact-check panel, chat, settings |
+
+## Tech stack (all free)
+
+- [Next.js](https://nextjs.org) + TypeScript + Tailwind CSS, hosted on Vercel's free Hobby plan
+- [Google Gemini API](https://aistudio.google.com) free tier via `@google/genai`
+- [Tavily](https://tavily.com) search API free plan (1,000 searches a month)
+- `zod` for schemas, `react-markdown` + `remark-gfm` for rendering
 
 ## Run locally
 
+1. Get two free keys, no credit card needed:
+   - Gemini: https://aistudio.google.com/apikey
+   - Tavily: https://app.tavily.com
+2. Install and start:
+
 ```bash
 npm install
-cp .env.example .env.local   # then put your key in it, or skip and paste a key in the app's Settings
+cp .env.example .env.local   # put the two keys in it, or paste them in the app's Settings instead
 npm run dev
 ```
 
@@ -47,11 +63,10 @@ Open http://localhost:3000.
 
 ## Deploy on Vercel
 
-1. Import this repository in Vercel (framework preset: Next.js).
-2. Optionally add an `ANTHROPIC_API_KEY` environment variable. If you add one, anyone with the URL can run research on your key. If you leave it out, each visitor uses their own key.
-3. Deploy. The API route sets `maxDuration = 300` seconds for long research runs.
+Import the repository in Vercel. Optionally add `GEMINI_API_KEY` and `TAVILY_API_KEY` as environment variables so visitors can use the demo without their own keys (they will share your free quota). Without them, each visitor pastes their own free keys in Settings.
 
-## Notes
+## Limits
 
-- Web search is billed per search by Anthropic on top of tokens. "Deep" runs cost more.
-- Reports can be wrong. Always check the linked sources.
+- Free tiers have daily and per-minute limits. A Standard run uses about 6 Gemini requests and 6 Tavily searches.
+- On Gemini's free tier, Google may use prompts and responses to improve its products. Do not research private information.
+- Reports can be wrong. Check the sources and the fact-check.
